@@ -15,6 +15,13 @@ class RipgrepHead < Formula
   depends_on "pkgconf" => :build
   depends_on "pcre2"
 
+  def fetch
+    root_dir = Hardware::CPU.intel? ? "/usr" : "/opt"
+    ENV.append_path "PATH", "#{root_dir}/local/rust/rustup/bin"
+    ENV["RUSTUP_HOME"] = "#{root_dir}/local/rust/rustup"
+    system "rustup", "run", "nightly", "cargo", "fetch", *std_cargo_fetch_args
+  end
+
   def install
     root_dir = Hardware::CPU.intel? ? "/usr" : "/opt"
     ENV.append_path "PATH", "#{root_dir}/local/rust/rustup/bin"
@@ -41,7 +48,7 @@ class RipgrepHead < Formula
 
     ENV["PCRE2_SYS_STATIC"] = "1"
 
-    system "rustup", "run", "nightly", "cargo", "install", "--verbose", "--locked", "--root=#{prefix}", "--path=.", "--features=pcre2"
+    system "rustup", "run", "nightly", "cargo", "install", "--verbose", *std_cargo_args(features: "pcre2")
 
     generate_completions_from_executable(bin/"rg", "--generate", base_name: "rg", shell_parameter_format: "complete-", shells: [:bash, :zsh, :fish])
     (man1/"rg.1").write Utils.safe_popen_read(bin/"rg", "--generate", "man")
