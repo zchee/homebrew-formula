@@ -30,12 +30,11 @@ class TmuxHead < Formula
     system "sh", "autogen.sh" if build.head?
 
     args = %W[
-      --disable-debug
       --disable-asan
-      --with-TERM=tmux-256color
       --enable-sixel
+      --disable-jemalloc
       --sysconfdir=#{etc}
-      --enable-utf8proc=#{formula_opt_prefix("utf8proc-head")}
+      --enable-utf8proc=yes
     ]
 
     ENV["LIBEVENT_CFLAGS"] = "-I#{formula_opt_include("libevent-head")}"
@@ -48,12 +47,12 @@ class TmuxHead < Formula
     ENV["LIBUTF8PROC_LIBS"] = "#{formula_opt_lib("utf8proc-head")}/libutf8proc.a"
 
     if Hardware::CPU.intel?
-      cflags  = "-march=x86-64-v4 -O3 -funroll-loops -ffast-math -fforce-addr -flto -std=c2x -DNDEBUG"
-      ldflags = "-march=x86-64-v4 -O3 -funroll-loops -ffast-math -fforce-addr -flto"
+      cflags  = "-march=x86-64-v4 -O3 -flto -std=c2x -DNDEBUG"
+      ldflags = "-march=x86-64-v4 -O3 -lresolv -flto"
     else
       cpu = `sysctl -n machdep.cpu.brand_string | awk '{ print tolower($1"-"$2) }'`.chomp
-      cflags = "-mcpu=#{cpu} -O3 -funroll-loops -ffast-math -fforce-addr -flto -std=c2x -DNDEBUG"
-      ldflags = "-mcpu=#{cpu} -O3 -funroll-loops -ffast-math -fforce-addr -lresolv"
+      cflags = "-mcpu=#{cpu} -O3 -flto -std=c2x -DNDEBUG"
+      ldflags = "-mcpu=#{cpu} -O3 -lresolv -flto"
     end
     cppflags = "-DNDEBUG"
     ENV.append "CFLAGS", *cflags
@@ -89,11 +88,52 @@ class TmuxHead < Formula
 end
 
 __END__
+diff --git a/client.c b/client.c
+index 21697277..58fc5f89 100644
+--- a/client.c
++++ b/client.c
+@@ -445,10 +445,11 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
+ {
+ 	char	**ss;
+ 	size_t	  sslen;
+-	int	  fd;
++	int	  fd, oobfd;
+ 	uint64_t  flags = client_flags;
+ 	pid_t	  pid;
+ 	u_int	  i;
++	const char *oobenv, *errstr;
+ 
+ 	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &flags, sizeof flags);
+ 	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &client_flags,
+@@ -474,6 +475,23 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
+ 		fatal("dup failed");
+ 	proc_send(client_peer, MSG_IDENTIFY_STDOUT, fd, NULL, 0);
+ 
++	/*
++	 * R3T M0: hand the kitty OOB channel fd to the server (the process
++	 * that writes this client's tty), then scrub both gate variables
++	 * BEFORE the environ loop below so neither the session environment
++	 * nor any pane ever sees the booby-trap variable.
++	 */
++	if ((oobenv = getenv("KITTY_TUI_OOB_FD")) != NULL) {
++		oobfd = strtonum(oobenv, 0, 0x7fffffff, &errstr);
++		if (errstr == NULL && (fd = dup(oobfd)) != -1) {
++			proc_send(client_peer, MSG_IDENTIFY_KITTYOOB, fd,
++			    NULL, 0);
++			close(oobfd);
++		}
++		unsetenv("KITTY_TUI_OOB_FD");
++	}
++	unsetenv("KITTY_ENABLE_TUI_OOB");
++
+ 	pid = getpid();
+ 	proc_send(client_peer, MSG_IDENTIFY_CLIENTPID, -1, &pid, sizeof pid);
+ 
 diff --git a/compat.h b/compat.h
-index 66a22640..6da50747 100644
+index 2a81845f..c4b8b91d 100644
 --- a/compat.h
 +++ b/compat.h
-@@ -453,6 +453,7 @@ int		 systemd_move_to_new_cgroup(char **);
+@@ -458,6 +458,7 @@ int		 systemd_move_to_new_cgroup(char **);
  int		 utf8proc_wcwidth(wchar_t);
  int		 utf8proc_mbtowc(wchar_t *, const char *, size_t);
  int		 utf8proc_wctomb(char *, wchar_t);
@@ -137,12 +177,95 @@ index 147da696..1e02aa85 100644
 +	return (utf8proc_grapheme_break_stateful(last,
 +	    (utf8proc_int32_t)next, &state));
 +}
+diff --git a/format.c b/format.c
+index b312e381..fd06c54b 100644
+--- a/format.c
++++ b/format.c
+@@ -1655,6 +1655,26 @@ format_cb_client_last_session(struct format_tree *ft)
+ 	return (NULL);
+ }
+ 
++/* Callback for client_kitty_oob (R3T M1 soak observability). */
++static void *
++format_cb_client_kitty_oob(struct format_tree *ft)
++{
++	struct client	*c = ft->c;
++	char		*s;
++
++	if (c == NULL)
++		return (NULL);
++	if (c->oob_armed)
++		return (xstrdup("armed"));
++	if (c->oob_failopens > 0) {
++		xasprintf(&s, "fallback:%d", c->oob_failopens);
++		return (s);
++	}
++	if (!options_get_number(global_options, "kitty-oob"))
++		return (xstrdup("off"));
++	return (xstrdup("none"));
++}
++
+ /* Callback for client_name. */
+ static void *
+ format_cb_client_name(struct format_tree *ft)
+@@ -2499,6 +2519,31 @@ format_cb_pane_id(struct format_tree *ft)
+ 	return (NULL);
+ }
+ 
++/* Callback for pane_kitty_oob (R3T M2 pane-hop observability).
++ * M2b: handshake-free lane -- armed means payload bytes seen.
++ */
++static void *
++format_cb_pane_kitty_oob(struct format_tree *ft)
++{
++	struct window_pane	*wp = ft->wp;
++	char			*s;
++
++	if (wp == NULL)
++		return (NULL);
++	if (wp->oob_event != NULL && wp->oob_bytes > 0) {
++		xasprintf(&s, "armed r=%u b=%llu pty=%u", wp->oob_reads,
++		    (unsigned long long)wp->oob_bytes, wp->pty_reads);
++		return (s);
++	}
++	if (wp->oob_event != NULL)
++		xasprintf(&s, "offered pty=%u", wp->pty_reads);
++	else if (wp->oob_broken)
++		xasprintf(&s, "fallback pty=%u", wp->pty_reads);
++	else
++		xasprintf(&s, "none pty=%u", wp->pty_reads);
++	return (s);
++}
++
+ /* Callback for pane_index. */
+ static void *
+ format_cb_pane_index(struct format_tree *ft)
+@@ -3696,6 +3741,9 @@ static const struct format_table_entry format_table[] = {
+ 	{ "client_key_table", FORMAT_TABLE_STRING,
+ 	  format_cb_client_key_table
+ 	},
++	{ "client_kitty_oob", FORMAT_TABLE_STRING,
++	  format_cb_client_kitty_oob
++	},
+ 	{ "client_last_session", FORMAT_TABLE_STRING,
+ 	  format_cb_client_last_session
+ 	},
+@@ -3957,6 +4005,9 @@ static const struct format_table_entry format_table[] = {
+ 	{ "pane_key_mode", FORMAT_TABLE_STRING,
+ 	  format_cb_pane_key_mode
+ 	},
++	{ "pane_kitty_oob", FORMAT_TABLE_STRING,
++	  format_cb_pane_kitty_oob
++	},
+ 	{ "pane_last", FORMAT_TABLE_STRING,
+ 	  format_cb_pane_last
+ 	},
 diff --git a/grid-view.c b/grid-view.c
-index 86317526..e29a285d 100644
+index fca1e245..5ab7bb54 100644
 --- a/grid-view.c
 +++ b/grid-view.c
-@@ -133,6 +133,51 @@ grid_view_scroll_region_down(struct grid *gd, u_int rupper, u_int rlower,
- 	grid_move_lines(gd, rupper + 1, rupper, rlower - rupper, bg);
+@@ -164,6 +164,51 @@ grid_view_scroll_region_down(struct grid *gd, u_int rupper, u_int rlower,
+ #endif
  }
  
 +/*
@@ -193,8 +316,8 @@ index 86317526..e29a285d 100644
  /* Insert lines. */
  void
  grid_view_insert_lines(struct grid *gd, u_int py, u_int ny, u_int bg)
-@@ -209,6 +254,112 @@ grid_view_insert_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
- 		grid_move_cells(gd, px + nx, px, py, sx - px - nx, bg);
+@@ -274,6 +319,112 @@ grid_view_insert_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
+ 	grid_clear(gd, px, py, nx, 1, bg);
  }
  
 +/*
@@ -306,7 +429,7 @@ index 86317526..e29a285d 100644
  /* Delete characters. */
  void
  grid_view_delete_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
-@@ -224,6 +375,38 @@ grid_view_delete_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
+@@ -289,6 +440,38 @@ grid_view_delete_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
  	grid_clear(gd, sx - nx, py, nx, 1, bg);
  }
  
@@ -346,10 +469,10 @@ index 86317526..e29a285d 100644
  char *
  grid_view_string_cells(struct grid *gd, u_int px, u_int py, u_int nx)
 diff --git a/input.c b/input.c
-index 0aac9bfb..b71dd9f3 100644
+index c9c192dd..32675039 100644
 --- a/input.c
 +++ b/input.c
-@@ -1308,7 +1308,7 @@ input_c0_dispatch(struct input_ctx *ictx)
+@@ -1322,7 +1322,7 @@ input_c0_dispatch(struct input_ctx *ictx)
  	struct window_pane	*wp = ictx->wp;
  	struct screen		*s = sctx->s;
  	struct grid_cell	 gc, first_gc;
@@ -358,7 +481,7 @@ index 0aac9bfb..b71dd9f3 100644
  	u_int			 width;
  	int			 has_content = 0;
  
-@@ -1329,9 +1329,16 @@ input_c0_dispatch(struct input_ctx *ictx)
+@@ -1343,9 +1343,16 @@ input_c0_dispatch(struct input_ctx *ictx)
  		screen_write_backspace(sctx);
  		break;
  	case '\011':	/* HT */
@@ -377,7 +500,7 @@ index 0aac9bfb..b71dd9f3 100644
  			break;
  
  		/* Find the next tab point, or use the last column if none. */
-@@ -1348,7 +1355,7 @@ input_c0_dispatch(struct input_ctx *ictx)
+@@ -1362,7 +1369,7 @@ input_c0_dispatch(struct input_ctx *ictx)
  			cx++;
  			if (bit_test(s->tabs, cx))
  				break;
@@ -386,16 +509,16 @@ index 0aac9bfb..b71dd9f3 100644
  
  		width = cx - s->cx;
  		if (has_content || width > sizeof gc.data.data)
-@@ -1469,7 +1476,7 @@ input_csi_dispatch(struct input_ctx *ictx)
- 	const struct input_table_entry	*entry;
+@@ -1484,7 +1491,7 @@ input_csi_dispatch(struct input_ctx *ictx)
  	struct options			*oo;
+ 	const char			*clip;
  	int				 i, n, m, ek, set, p;
 -	u_int				 cx, bg = ictx->cell.cell.bg;
 +	u_int				 cx, cbtfloor, bg = ictx->cell.cell.bg;
+ 	int64_t				 v;
  
  	if (ictx->flags & INPUT_DISCARD)
- 		return (0);
-@@ -1493,13 +1500,21 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1509,13 +1516,21 @@ input_csi_dispatch(struct input_ctx *ictx)
  		cx = s->cx;
  		if (cx > screen_size_x(s) - 1)
  			cx = screen_size_x(s) - 1;
@@ -419,7 +542,7 @@ index 0aac9bfb..b71dd9f3 100644
  		}
  		s->cx = cx;
  		break;
-@@ -1681,6 +1696,9 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1694,6 +1709,9 @@ input_csi_dispatch(struct input_ctx *ictx)
  		case 25:	/* DECTCEM */
  			n = (s->mode & MODE_CURSOR) ? 1 : 2;
  			break;
@@ -429,7 +552,7 @@ index 0aac9bfb..b71dd9f3 100644
  		case 47:
  		case 1047:
  		case 1049:	/* alternate screen */
-@@ -1710,9 +1728,15 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1723,9 +1741,15 @@ input_csi_dispatch(struct input_ctx *ictx)
  		case 2026:	/* synchronized output */
  			n = (s->mode & MODE_SYNC) ? 1 : 2;
  			break;
@@ -445,7 +568,7 @@ index 0aac9bfb..b71dd9f3 100644
  		default:
  			n = 0;
  			break;
-@@ -1827,7 +1851,19 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1842,7 +1866,19 @@ input_csi_dispatch(struct input_ctx *ictx)
  		input_csi_dispatch_rm_private(ictx);
  		break;
  	case INPUT_CSI_SCP:
@@ -466,7 +589,7 @@ index 0aac9bfb..b71dd9f3 100644
  		break;
  	case INPUT_CSI_SGR:
  		input_csi_dispatch_sgr(ictx);
-@@ -1925,6 +1961,7 @@ static void
+@@ -1940,6 +1976,7 @@ static void
  input_csi_dispatch_rm_private(struct input_ctx *ictx)
  {
  	struct screen_write_ctx	*sctx = &ictx->ctx;
@@ -474,7 +597,7 @@ index 0aac9bfb..b71dd9f3 100644
  	struct grid_cell	*gc = &ictx->cell.cell;
  	u_int			 i;
  
-@@ -1936,6 +1973,7 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
+@@ -1951,6 +1988,7 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
  			screen_write_mode_clear(sctx, MODE_KCURSOR);
  			break;
  		case 3:		/* DECCOLM */
@@ -482,7 +605,7 @@ index 0aac9bfb..b71dd9f3 100644
  			screen_write_cursormove(sctx, 0, 0, 1);
  			screen_write_clearscreen(sctx, gc->bg);
  			break;
-@@ -1953,6 +1991,15 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
+@@ -1968,6 +2006,15 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
  		case 25:	/* TCEM */
  			screen_write_mode_clear(sctx, MODE_CURSOR);
  			break;
@@ -498,9 +621,9 @@ index 0aac9bfb..b71dd9f3 100644
  		case 1000:
  		case 1001:
  		case 1002:
-@@ -1981,6 +2028,12 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
+@@ -1996,6 +2043,12 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
  		case 2026:
- 			screen_write_stop_sync(ictx->wp);
+ 			screen_write_end_sync(sctx);
  			break;
 +		case 2027:
 +			screen_write_mode_clear(sctx, MODE_GRAPHEME_CLUSTERS);
@@ -511,15 +634,15 @@ index 0aac9bfb..b71dd9f3 100644
  		case 2031:
  			screen_write_mode_clear(sctx, MODE_THEME_UPDATES);
  			if (ictx->wp != NULL)
-@@ -2022,6 +2075,7 @@ static void
+@@ -2037,6 +2090,7 @@ static void
  input_csi_dispatch_sm_private(struct input_ctx *ictx)
  {
  	struct screen_write_ctx	*sctx = &ictx->ctx;
 +	struct screen		*s = sctx->s;
+ 	struct window_pane	*wp = ictx->wp;
  	struct grid_cell	*gc = &ictx->cell.cell;
  	u_int			 i;
- 
-@@ -2033,6 +2087,7 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
+@@ -2049,6 +2103,7 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
  			screen_write_mode_set(sctx, MODE_KCURSOR);
  			break;
  		case 3:		/* DECCOLM */
@@ -527,7 +650,7 @@ index 0aac9bfb..b71dd9f3 100644
  			screen_write_cursormove(sctx, 0, 0, 1);
  			screen_write_clearscreen(sctx, ictx->cell.cell.bg);
  			break;
-@@ -2050,6 +2105,9 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
+@@ -2066,6 +2121,9 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
  		case 25:	/* TCEM */
  			screen_write_mode_set(sctx, MODE_CURSOR);
  			break;
@@ -537,23 +660,336 @@ index 0aac9bfb..b71dd9f3 100644
  		case 1000:
  			screen_write_mode_clear(sctx, ALL_MOUSE_MODES);
  			screen_write_mode_set(sctx, MODE_MOUSE_STANDARD);
-@@ -2091,6 +2149,16 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
+@@ -2107,6 +2165,14 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
  		case 2026:
- 			screen_write_start_sync(ictx->wp);
+ 			screen_write_start_sync(wp);
  			break;
 +		case 2027:
 +			screen_write_mode_set(sctx, MODE_GRAPHEME_CLUSTERS);
 +			break;
 +		case 2048:
 +			screen_write_mode_set(sctx, MODE_RESIZE_REPORT);
-+			if (ictx->wp != NULL) {
-+				window_pane_send_resize_report(ictx->wp,
-+				    ictx->wp->sx, ictx->wp->sy);
-+			}
++			if (wp != NULL)
++				window_pane_send_resize_report(wp, wp->sx, wp->sy);
 +			break;
  		default:
  			log_debug("%s: unknown '%c'", __func__, ictx->ch);
  			break;
+diff --git a/options-table.c b/options-table.c
+index 4faf6389..684f7435 100644
+--- a/options-table.c
++++ b/options-table.c
+@@ -440,6 +440,7 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "escape-time",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SERVER,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = INT_MAX,
+ 	  .default_num = 10,
+@@ -537,6 +538,26 @@ const struct options_table_entry options_table[] = {
+ 	},
+ #endif
+ 
++	{ .name = "kitty-oob",
++	  .type = OPTIONS_TABLE_FLAG,
++	  .scope = OPTIONS_TABLE_SERVER,
++	  .default_num = 1,
++	  .text = "Whether to use kitty's out-of-band bulk channel for client "
++		  "tty output when the attaching client offers one "
++		  "(KITTY_TUI_OOB_FD). Kill switch; the channel itself is "
++		  "opt-in on the kitty side."
++	},
++
++	{ .name = "kitty-oob-pane",
++	  .type = OPTIONS_TABLE_FLAG,
++	  .scope = OPTIONS_TABLE_SERVER,
++	  .default_num = 1,
++	  .text = "Whether to offer new panes an out-of-band bulk channel "
++		  "(TMUX_TUI_OOB_FD) that cooperating programs may use "
++		  "instead of the pane tty for bulk output. Independent of "
++		  "kitty-oob so each hop can be toggled alone."
++	},
++
+ 	{ .name = "input-buffer-size",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SERVER,
+@@ -594,6 +615,7 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "prefix-timeout",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SERVER,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = INT_MAX,
+ 	  .default_num = 0,
+@@ -851,6 +873,7 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "assume-paste-time",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SESSION,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = INT_MAX,
+ 	  .default_num = 1,
+@@ -920,6 +943,7 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "display-time",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SESSION,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = INT_MAX,
+ 	  .default_num = 750,
+@@ -949,6 +973,7 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "initial-repeat-time",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SESSION,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = 2000000,
+ 	  .default_num = 0,
+@@ -969,11 +994,13 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "lock-after-time",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SESSION,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = INT_MAX,
+ 	  .default_num = 0,
+ 	  .unit = "seconds",
+-	  .text = "Time after which a client is locked if not used."
++	  .text = "Time after which a client is locked if not used. A value "
++		  "without a unit is in seconds. Zero means never."
+ 	},
+ 
+ 	{ .name = "lock-command",
+@@ -1062,6 +1089,7 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "repeat-time",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SESSION,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = 2000000,
+ 	  .default_num = 500,
+@@ -1165,11 +1193,14 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "status-interval",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_SESSION,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = INT_MAX,
+-	  .default_num = 15,
++	  .default_num = 15000,
+ 	  .unit = "seconds",
+-	  .text = "Number of seconds between status line updates."
++	  .text = "Time between status line updates. A value without a unit "
++		  "is in seconds, so '500ms' is needed to update more than "
++		  "once a second. Zero means never."
+ 	},
+ 
+ 	{ .name = "status-justify",
+@@ -1495,6 +1526,7 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "display-panes-time",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_WINDOW,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 1,
+ 	  .maximum = INT_MAX,
+ 	  .default_num = 1000,
+@@ -1772,6 +1804,7 @@ const struct options_table_entry options_table[] = {
+ 	{ .name = "pane-scrollbars-timeout",
+ 	  .type = OPTIONS_TABLE_NUMBER,
+ 	  .scope = OPTIONS_TABLE_WINDOW,
++	  .flags = OPTIONS_TABLE_IS_TIME,
+ 	  .minimum = 0,
+ 	  .maximum = INT_MAX,
+ 	  .default_num = 500,
+diff --git a/options.c b/options.c
+index 541ba68d..1a01fa6e 100644
+--- a/options.c
++++ b/options.c
+@@ -184,6 +184,135 @@ options_value_free(struct options_entry *o, union options_value *ov)
+ 		cmd_list_free(ov->cmdlist);
+ }
+ 
++/*
++ * Time options are stored in milliseconds. A value written without a unit is
++ * in the unit named by the table entry, so options which have always been
++ * documented in seconds keep working with existing configuration.
++ */
++static const struct {
++	const char	*name;
++	long long	 scale;
++} options_time_units[] = {
++	{ "ms", 1 },
++	{ "millisecond", 1 },
++	{ "milliseconds", 1 },
++	{ "s", 1000 },
++	{ "second", 1000 },
++	{ "seconds", 1000 },
++	{ "m", 60 * 1000LL },
++	{ "minute", 60 * 1000LL },
++	{ "minutes", 60 * 1000LL },
++	{ "h", 3600 * 1000LL },
++	{ "hour", 3600 * 1000LL },
++	{ "hours", 3600 * 1000LL }
++};
++
++/* Look up a time unit, returning zero if it is not known. */
++static long long
++options_time_lookup(const char *unit)
++{
++	u_int	i;
++
++	for (i = 0; i < nitems(options_time_units); i++) {
++		if (strcasecmp(options_time_units[i].name, unit) == 0)
++			return (options_time_units[i].scale);
++	}
++	return (0);
++}
++
++/* Milliseconds in the unit a time option is written in by default. */
++static long long
++options_time_default_scale(const struct options_table_entry *oe)
++{
++	long long	scale;
++
++	if (oe->unit == NULL || (scale = options_time_lookup(oe->unit)) == 0)
++		return (1);
++	return (scale);
++}
++
++/*
++ * Convert a time option to a string. The default unit is used if the value can
++ * be given exactly in it, otherwise the value is written in milliseconds.
++ */
++static char *
++options_time_to_string(const struct options_table_entry *oe, long long number)
++{
++	long long	 scale;
++	char		*s;
++
++	scale = options_time_default_scale(oe);
++	if (scale != 1 && number % scale != 0)
++		xasprintf(&s, "%lldms", number);
++	else
++		xasprintf(&s, "%lld", number / scale);
++	return (s);
++}
++
++/* Convert a string with an optional unit suffix to a time in milliseconds. */
++static int
++options_time_from_string(const struct options_table_entry *oe,
++    const char *value, long long *number, char **cause)
++{
++	const char	*errstr, *cp = value, *suffix;
++	char		*digits;
++	long long	 n, scale;
++
++	while (*cp == ' ' || *cp == '\t')
++		cp++;
++	suffix = cp + strspn(cp, "+-0123456789");
++	if (suffix == cp) {
++		xasprintf(cause, "value is invalid: %s", value);
++		return (-1);
++	}
++	digits = xstrndup(cp, suffix - cp);
++
++	while (*suffix == ' ' || *suffix == '\t')
++		suffix++;
++	if (*suffix == '\0')
++		scale = options_time_default_scale(oe);
++	else if ((scale = options_time_lookup(suffix)) == 0) {
++		xasprintf(cause, "unknown time unit: %s", suffix);
++		free(digits);
++		return (-1);
++	}
++
++	/* Bound the number before scaling so the multiplication cannot wrap. */
++	n = strtonum(digits, 0, oe->maximum / scale, &errstr);
++	free(digits);
++	if (errstr != NULL) {
++		xasprintf(cause, "value is %s: %s", errstr, value);
++		return (-1);
++	}
++	n *= scale;
++	if (n < (long long)oe->minimum) {
++		xasprintf(cause, "value is too small: %s", value);
++		return (-1);
++	}
++
++	*number = n;
++	return (0);
++}
++
++/*
++ * Get the unit to show after an option value, or NULL if the value already
++ * says what unit it is in.
++ */
++const char *
++options_value_unit(const struct options_table_entry *oe, const char *value)
++{
++	if (oe == NULL || oe->unit == NULL)
++		return (NULL);
++	if (oe->flags & OPTIONS_TABLE_IS_TIME) {
++		if (value == NULL)
++			return (NULL);
++		value += strspn(value, " \t+-0123456789");
++		if (*value != '\0')
++			return (NULL);
++	}
++	return (oe->unit);
++}
++
+ static char *
+ options_value_to_string(struct options_entry *o, union options_value *ov,
+     int numeric)
+@@ -195,7 +324,11 @@ options_value_to_string(struct options_entry *o, union options_value *ov,
+ 	if (OPTIONS_IS_NUMBER(o)) {
+ 		switch (o->tableentry->type) {
+ 		case OPTIONS_TABLE_NUMBER:
+-			xasprintf(&s, "%lld", ov->number);
++			if (o->tableentry->flags & OPTIONS_TABLE_IS_TIME)
++				s = options_time_to_string(o->tableentry,
++				    ov->number);
++			else
++				xasprintf(&s, "%lld", ov->number);
+ 			break;
+ 		case OPTIONS_TABLE_KEY:
+ 			s = xstrdup(key_string_lookup_key(ov->number, 0));
+@@ -366,7 +499,10 @@ options_default_to_string(const struct options_table_entry *oe)
+ 		s = xstrdup(oe->default_str);
+ 		break;
+ 	case OPTIONS_TABLE_NUMBER:
+-		xasprintf(&s, "%lld", oe->default_num);
++		if (oe->flags & OPTIONS_TABLE_IS_TIME)
++			s = options_time_to_string(oe, oe->default_num);
++		else
++			xasprintf(&s, "%lld", oe->default_num);
+ 		break;
+ 	case OPTIONS_TABLE_KEY:
+ 		s = xstrdup(key_string_lookup_key(oe->default_num, 0));
+@@ -1314,10 +1450,18 @@ options_from_string(struct options *oo, const struct options_table_entry *oe,
+ 		free(old);
+ 		return (0);
+ 	case OPTIONS_TABLE_NUMBER:
+-		number = strtonum(value, oe->minimum, oe->maximum, &errstr);
+-		if (errstr != NULL) {
+-			xasprintf(cause, "value is %s: %s", errstr, value);
+-			return (-1);
++		if (oe->flags & OPTIONS_TABLE_IS_TIME) {
++			if (options_time_from_string(oe, value, &number,
++			    cause) != 0)
++				return (-1);
++		} else {
++			number = strtonum(value, oe->minimum, oe->maximum,
++			    &errstr);
++			if (errstr != NULL) {
++				xasprintf(cause, "value is %s: %s", errstr,
++				    value);
++				return (-1);
++			}
+ 		}
+ 		options_set_number(oo, name, number);
+ 		return (0);
 diff --git a/regress/grapheme-cluster-mode.result b/regress/grapheme-cluster-mode.result
 new file mode 100644
 index 00000000..c922e62b
@@ -975,10 +1411,10 @@ index 00000000..43b86e0b
 +
 +exit $exit_status
 diff --git a/screen-write.c b/screen-write.c
-index a311296e..c9e5b961 100644
+index 2ec40fa1..3f52c569 100644
 --- a/screen-write.c
 +++ b/screen-write.c
-@@ -59,6 +59,27 @@ struct screen_write_cline {
+@@ -61,6 +61,27 @@ struct screen_write_cline {
  TAILQ_HEAD(, screen_write_citem)  screen_write_citem_freelist =
      TAILQ_HEAD_INITIALIZER(screen_write_citem_freelist);
  
@@ -1006,7 +1442,7 @@ index a311296e..c9e5b961 100644
  static struct screen_write_citem *
  screen_write_get_citem(void)
  {
-@@ -275,6 +296,8 @@ screen_write_initctx(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
+@@ -303,6 +324,8 @@ screen_write_initctx(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
  	ttyctx->ocy = s->cy;
  	ttyctx->orlower = s->rlower;
  	ttyctx->orupper = s->rupper;
@@ -1015,7 +1451,7 @@ index a311296e..c9e5b961 100644
  
  	if (check_obscured && screen_write_pane_is_obscured(ctx))
  		ttyctx->flags |= TTY_CTX_PANE_OBSCURED;
-@@ -424,6 +447,7 @@ screen_write_reset(struct screen_write_ctx *ctx)
+@@ -457,6 +480,7 @@ screen_write_reset(struct screen_write_ctx *ctx)
  
  	screen_reset_tabs(s);
  	screen_write_scrollregion(ctx, 0, screen_size_y(s) - 1);
@@ -1023,7 +1459,7 @@ index a311296e..c9e5b961 100644
  
  	s->mode = MODE_CURSOR|MODE_WRAP;
  
-@@ -1120,13 +1144,21 @@ void
+@@ -1175,13 +1199,21 @@ void
  screen_write_cursorright(struct screen_write_ctx *ctx, u_int nx)
  {
  	struct screen	*s = ctx->s;
@@ -1048,7 +1484,7 @@ index a311296e..c9e5b961 100644
  	if (nx == 0)
  		return;
  
-@@ -1140,13 +1172,21 @@ void
+@@ -1195,13 +1227,21 @@ void
  screen_write_cursorleft(struct screen_write_ctx *ctx, u_int nx)
  {
  	struct screen	*s = ctx->s;
@@ -1073,7 +1509,7 @@ index a311296e..c9e5b961 100644
  	if (nx == 0)
  		return;
  
-@@ -1169,8 +1209,10 @@ screen_write_backspace(struct screen_write_ctx *ctx)
+@@ -1224,8 +1264,10 @@ screen_write_backspace(struct screen_write_ctx *ctx)
  		gl = grid_get_line(s->grid, s->grid->hsize + cy - 1);
  		if (gl->flags & GRID_LINE_WRAPPED) {
  			cy--;
@@ -1085,7 +1521,7 @@ index a311296e..c9e5b961 100644
  	} else
  		cx--;
  
-@@ -1205,10 +1247,23 @@ screen_write_redraw_line(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
+@@ -1260,10 +1302,23 @@ screen_write_redraw_line(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
  	struct screen		*s = ctx->s;
  	struct grid_cell	 gc, ngc;
  	u_int			 sx = screen_size_x(s), cx, i;
@@ -1101,7 +1537,7 @@ index a311296e..c9e5b961 100644
 +	 */
 +	if (wp == NULL) {
 +		if (ttyctx->redraw_cb != NULL)
-+			ttyctx->redraw_cb(ttyctx);
++			ttyctx->redraw_cb(ttyctx, yy, 1);
 +		return;
 +	}
 +	xoff = wp->xoff;
@@ -1110,7 +1546,7 @@ index a311296e..c9e5b961 100644
  	r = window_visible_ranges(wp, xoff, yoff + yy, sx, NULL);
  	for (i = 0; i < r->used; i++) {
  		ri = &r->ranges[i];
-@@ -1292,6 +1347,16 @@ screen_write_redraw_pane(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx)
+@@ -1462,6 +1517,17 @@ screen_write_redraw_pane(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx)
  	struct screen	*s = ctx->s;
  	u_int		 yy;
  
@@ -1120,14 +1556,15 @@ index a311296e..c9e5b961 100644
 +	 */
 +	if (ctx->wp == NULL) {
 +		if (ttyctx->redraw_cb != NULL)
-+			ttyctx->redraw_cb(ttyctx);
++			ttyctx->redraw_cb(ttyctx, 0,
++			    screen_size_y(s));
 +		return;
 +	}
 +
  	for (yy = 0; yy < screen_size_y(s); yy++)
  		screen_write_redraw_line(ctx, ttyctx, yy);
  }
-@@ -1323,6 +1388,9 @@ screen_write_alignmenttest(struct screen_write_ctx *ctx)
+@@ -1492,6 +1558,9 @@ screen_write_alignmenttest(struct screen_write_ctx *ctx)
  	s->rupper = 0;
  	s->rlower = screen_size_y(s) - 1;
  
@@ -1137,9 +1574,9 @@ index a311296e..c9e5b961 100644
  	screen_write_collect_clear(ctx, 0, screen_size_y(s) - 1);
  
  	screen_write_initctx(ctx, &ttyctx, 1, 1);
-@@ -1363,6 +1431,26 @@ screen_write_insertcharacter(struct screen_write_ctx *ctx, u_int nx, u_int bg)
- 	screen_write_initctx(ctx, &ttyctx, 0, 1);
- 	ttyctx.bg = bg;
+@@ -1570,6 +1639,26 @@ screen_write_insertcharacter(struct screen_write_ctx *ctx, u_int nx, u_int bg)
+ 	image_redraw_area(ctx, 0, s->cy, screen_size_x(s), 1);
+ #endif
  
 +	if (s->mode & MODE_LEFT_RIGHT_MARGIN) {
 +		u_int	left = screen_write_left(s), right = screen_write_right(s);
@@ -1161,12 +1598,12 @@ index a311296e..c9e5b961 100644
 +		return;
 +	}
 +
+ 	screen_write_clear_padding(ctx, s->cx);
+ 	screen_write_clear_padding(ctx, screen_size_x(s) - nx);
  	grid_view_insert_cells(s->grid, s->cx, s->cy, nx, bg);
- 
- 	screen_write_collect_flush(ctx, 0, __func__);
-@@ -1404,6 +1492,27 @@ screen_write_deletecharacter(struct screen_write_ctx *ctx, u_int nx, u_int bg)
- 	screen_write_initctx(ctx, &ttyctx, 0, 1);
- 	ttyctx.bg = bg;
+@@ -1612,6 +1701,27 @@ screen_write_deletecharacter(struct screen_write_ctx *ctx, u_int nx, u_int bg)
+ 	image_redraw_area(ctx, 0, s->cy, screen_size_x(s), 1);
+ #endif
  
 +	if (s->mode & MODE_LEFT_RIGHT_MARGIN) {
 +		u_int	left = screen_write_left(s), right = screen_write_right(s);
@@ -1189,28 +1626,12 @@ index a311296e..c9e5b961 100644
 +		return;
 +	}
 +
+ 	screen_write_clear_padding(ctx, s->cx);
+ 	screen_write_clear_padding(ctx, s->cx + nx);
  	grid_view_delete_cells(s->grid, s->cx, s->cy, nx, bg);
- 
- 	screen_write_collect_flush(ctx, 0, __func__);
-@@ -1478,6 +1587,15 @@ screen_write_insertline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
+@@ -1698,6 +1808,26 @@ screen_write_insertline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
+ 	    s->rlower + 1 - s->cy);
  #endif
- 
- 	if (s->cy < s->rupper || s->cy > s->rlower) {
-+		/*
-+		 * With left-right margins active, IL only acts when the cursor
-+		 * is inside the scroll region; outside it is a no-op (as in
-+		 * xterm) rather than a full-width insert that would disturb
-+		 * columns outside the margins.
-+		 */
-+		if (s->mode & MODE_LEFT_RIGHT_MARGIN)
-+			return;
-+
- 		if (ny > sy - s->cy)
- 			ny = sy - s->cy;
- 		if (ny == 0)
-@@ -1510,6 +1628,26 @@ screen_write_insertline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
- 	screen_write_initctx(ctx, &ttyctx, 1, 1);
- 	ttyctx.bg = bg;
  
 +	if (s->mode & MODE_LEFT_RIGHT_MARGIN) {
 +		u_int	left = screen_write_left(s), right = screen_write_right(s);
@@ -1232,28 +1653,12 @@ index a311296e..c9e5b961 100644
 +		return;
 +	}
 +
- 	if (s->cy < s->rupper || s->cy > s->rlower)
- 		grid_view_insert_lines(gd, s->cy, ny, bg);
- 	else
-@@ -1546,6 +1684,15 @@ screen_write_deleteline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
- #endif
+ 	grid_view_insert_lines_region(gd, s->rlower, s->cy, ny, bg);
  
- 	if (s->cy < s->rupper || s->cy > s->rlower) {
-+		/*
-+		 * With left-right margins active, DL only acts when the cursor
-+		 * is inside the scroll region; outside it is a no-op (as in
-+		 * xterm) rather than a full-width delete that would disturb
-+		 * columns outside the margins.
-+		 */
-+		if (s->mode & MODE_LEFT_RIGHT_MARGIN)
-+			return;
-+
- 		if (ny > sy - s->cy)
- 			ny = sy - s->cy;
- 		if (ny == 0)
-@@ -1580,6 +1727,25 @@ screen_write_deleteline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
- 	screen_write_initctx(ctx, &ttyctx, 1, 1);
- 	ttyctx.bg = bg;
+ 	screen_write_collect_flush(ctx, 0, __func__);
+@@ -1741,6 +1871,25 @@ screen_write_deleteline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
+ 	image_redraw_area(ctx, 0, s->cy, screen_size_x(s), ry);
+ #endif
  
 +	if (s->mode & MODE_LEFT_RIGHT_MARGIN) {
 +		u_int	left = screen_write_left(s), right = screen_write_right(s);
@@ -1274,10 +1679,10 @@ index a311296e..c9e5b961 100644
 +		return;
 +	}
 +
- 	if (s->cy < s->rupper || s->cy > s->rlower)
- 		grid_view_delete_lines(gd, s->cy, ny, bg);
- 	else
-@@ -1707,6 +1873,19 @@ screen_write_cursormove(struct screen_write_ctx *ctx, int px, int py,
+ 	grid_view_delete_lines_region(gd, s->rlower, s->cy, ny, bg);
+ 
+ 	screen_write_collect_flush(ctx, 0, __func__);
+@@ -1880,6 +2029,19 @@ screen_write_cursormove(struct screen_write_ctx *ctx, int px, int py,
  			py += s->rupper;
  	}
  
@@ -1297,8 +1702,8 @@ index a311296e..c9e5b961 100644
  	if (px != -1 && (u_int)px > screen_size_x(s) - 1)
  		px = screen_size_x(s) - 1;
  	if (py != -1 && (u_int)py > screen_size_y(s) - 1)
-@@ -1735,6 +1914,23 @@ screen_write_reverseindex(struct screen_write_ctx *ctx, u_int bg)
- 		ctx->wp->flags |= PANE_REDRAW;
+@@ -1907,6 +2069,23 @@ screen_write_reverseindex(struct screen_write_ctx *ctx, u_int bg)
+ 	image_redraw_scroll(ctx);
  #endif
  
 +	if (s->mode & MODE_LEFT_RIGHT_MARGIN) {
@@ -1321,7 +1726,7 @@ index a311296e..c9e5b961 100644
  	grid_view_scroll_region_down(s->grid, s->rupper, s->rlower, bg);
  	screen_write_collect_flush(ctx, 0, __func__);
  
-@@ -1775,6 +1971,37 @@ screen_write_scrollregion(struct screen_write_ctx *ctx, u_int rupper,
+@@ -1947,6 +2126,37 @@ screen_write_scrollregion(struct screen_write_ctx *ctx, u_int rupper,
  	s->rlower = rlower;
  }
  
@@ -1359,16 +1764,16 @@ index a311296e..c9e5b961 100644
  /* Line feed. */
  void
  screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
-@@ -1782,6 +2009,7 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
+@@ -1954,6 +2164,7 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
  	struct screen		*s = ctx->s;
  	struct grid		*gd = s->grid;
  	struct grid_line	*gl;
 +	struct tty_ctx		 ttyctx;
- #ifdef ENABLE_SIXEL
- 	int			 redraw = 0;
- #endif
-@@ -1814,6 +2042,25 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
- 		ctx->wp->flags |= PANE_REDRAW;
+ 	u_int			 rupper = s->rupper, rlower = s->rlower;
+ 
+ 	gl = grid_get_line(gd, gd->hsize + s->cy);
+@@ -1978,6 +2189,25 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
+ 	image_redraw_scroll(ctx);
  #endif
  
 +	if (s->mode & MODE_LEFT_RIGHT_MARGIN) {
@@ -1393,7 +1798,7 @@ index a311296e..c9e5b961 100644
  	grid_view_scroll_region_up(gd, s->rupper, s->rlower, bg);
  	screen_write_collect_scroll(ctx, bg);
  	ctx->scrolled++;
-@@ -1825,6 +2072,7 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
+@@ -1989,6 +2219,7 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
  {
  	struct screen	*s = ctx->s;
  	struct grid	*gd = s->grid;
@@ -1401,8 +1806,8 @@ index a311296e..c9e5b961 100644
  	u_int		 i;
  
  	if (lines == 0)
-@@ -1842,6 +2090,25 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
- 		ctx->wp->flags |= PANE_REDRAW;
+@@ -2005,6 +2236,25 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
+ 	image_redraw_scroll(ctx);
  #endif
  
 +	if (s->mode & MODE_LEFT_RIGHT_MARGIN) {
@@ -1427,8 +1832,8 @@ index a311296e..c9e5b961 100644
  	for (i = 0; i < lines; i++) {
  		grid_view_scroll_region_up(gd, s->rupper, s->rlower, bg);
  		screen_write_collect_scroll(ctx, bg);
-@@ -1871,6 +2138,21 @@ screen_write_scrolldown(struct screen_write_ctx *ctx, u_int lines, u_int bg)
- 		ctx->wp->flags |= PANE_REDRAW;
+@@ -2033,6 +2283,21 @@ screen_write_scrolldown(struct screen_write_ctx *ctx, u_int lines, u_int bg)
+ 	image_redraw_scroll(ctx);
  #endif
  
 +	if (s->mode & MODE_LEFT_RIGHT_MARGIN) {
@@ -1449,7 +1854,7 @@ index a311296e..c9e5b961 100644
  	for (i = 0; i < lines; i++)
  		grid_view_scroll_region_down(gd, s->rupper, s->rlower, bg);
  
-@@ -1892,7 +2174,17 @@ screen_write_scrolldown(struct screen_write_ctx *ctx, u_int lines, u_int bg)
+@@ -2054,7 +2319,17 @@ screen_write_scrolldown(struct screen_write_ctx *ctx, u_int lines, u_int bg)
  void
  screen_write_carriagereturn(struct screen_write_ctx *ctx)
  {
@@ -1468,7 +1873,7 @@ index a311296e..c9e5b961 100644
  }
  
  /* Clear to end of screen from cursor. */
-@@ -2586,6 +2878,8 @@ screen_write_collect_add(struct screen_write_ctx *ctx,
+@@ -2797,6 +3072,8 @@ screen_write_collect_add(struct screen_write_ctx *ctx,
  		collect = 0;
  	else if (s->mode & MODE_INSERT)
  		collect = 0;
@@ -1477,16 +1882,16 @@ index a311296e..c9e5b961 100644
  	else if (s->sel != NULL)
  		collect = 0;
  	if (!collect) {
-@@ -2627,6 +2921,7 @@ screen_write_cell(struct screen_write_ctx *ctx, const struct grid_cell *gc)
- 	struct tty_ctx		 ttyctx;
+@@ -2840,6 +3117,7 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
  	u_int			 sx = screen_size_x(s), sy = screen_size_y(s);
  	u_int			 width = ud->width, xx, not_wrap, i, n, vis;
+ 	u_int			 ins_width = width;
 +	u_int			 mlx, rx;
  	int			 selected, skip = 1, redraw = 0;
  	int			 yoff = 0, xoff = 0;
  	struct visible_ranges	*r;
-@@ -2636,6 +2931,15 @@ screen_write_cell(struct screen_write_ctx *ctx, const struct grid_cell *gc)
- 	if (gc->flags & GRID_FLAG_PADDING)
+@@ -2849,6 +3127,15 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
+ 	if (width > sx)
  		return;
  
 +	/*
@@ -1498,12 +1903,12 @@ index a311296e..c9e5b961 100644
 +	mlx = screen_write_left(s);
 +	rx = screen_write_right(s) + 1;
 +
- 	/* Get the previous cell to check for combining. */
- 	if (screen_write_combine(ctx, gc) != 0)
- 		return;
-@@ -2655,11 +2959,18 @@ screen_write_cell(struct screen_write_ctx *ctx, const struct grid_cell *gc)
- 		skip = 0;
- 	}
+ 	/* Flush any existing scrolling. */
+ 	screen_write_collect_flush(ctx, 1, __func__);
+ 
+@@ -2863,11 +3150,18 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
+ 	if (s->cx <= sx - width)
+ 		ins_width -= old_width;
  
 -	/* Check this will fit on the current line and wrap if not. */
 -	if ((s->mode & MODE_WRAP) && s->cx > sx - width) {
@@ -1523,12 +1928,13 @@ index a311296e..c9e5b961 100644
  		screen_write_collect_flush(ctx, 0, __func__);
  	}
  
-@@ -2740,10 +3051,12 @@ screen_write_cell(struct screen_write_ctx *ctx, const struct grid_cell *gc)
+@@ -2969,10 +3263,13 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
  	 * replace it.
  	 */
  	not_wrap = !(s->mode & MODE_WRAP);
--	if (s->cx <= sx - not_wrap - width)
-+	if (s->cx >= mlx && s->cx <= rx - not_wrap - width)
+-	if (width <= sx - not_wrap && s->cx <= sx - not_wrap - width)
++	if (s->cx >= mlx && width <= rx - not_wrap &&
++	    s->cx <= rx - not_wrap - width)
 +		screen_write_set_cursor(ctx, s->cx + width, -1);
 +	else if (s->cx < mlx)
  		screen_write_set_cursor(ctx, s->cx + width, -1);
@@ -1537,8 +1943,8 @@ index a311296e..c9e5b961 100644
 +		screen_write_set_cursor(ctx, rx - not_wrap, -1);
  
  	/* Create space for character in insert mode. */
- 	if (s->mode & MODE_INSERT) {
-@@ -2825,7 +3138,8 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
+ 	if ((s->mode & MODE_INSERT) && ins_width != 0) {
+@@ -3074,7 +3371,8 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
  		zero_width = 1;
  	else if (utf8_is_vs(ud)) {
  		zero_width = 1;
@@ -1548,9 +1954,9 @@ index a311296e..c9e5b961 100644
  			force_wide = 1;
  	} else if (ud->width == 0)
  		zero_width = 1;
-@@ -2864,15 +3178,20 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
- 				force_wide = 1;
- 			else if (utf8_should_combine(ud, &last.data))
+@@ -3111,15 +3409,20 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
+ 		case HANGULJAMO_STATE_NOT_HANGULJAMO:
+ 			if (utf8_should_combine(ud, &last.data))
  				force_wide = 1;
 -			else if (!utf8_has_zwj(&last.data))
 +			else if (!utf8_has_zwj(&last.data) &&
@@ -1566,16 +1972,16 @@ index a311296e..c9e5b961 100644
 +	if (last.data.size + ud->size > sizeof last.data.data) {
 +		log_debug("%s: %.*s would be too long, not combining", __func__,
 +		    (int)ud->size, ud->data);
- 		return (0);
+ 		return (zero_width);
 +	}
  
  	/* Combining; flush any pending output. */
  	screen_write_collect_flush(ctx, 0, __func__);
 diff --git a/screen.c b/screen.c
-index 6b539b38..705c24af 100644
+index 3e3dcbee..5c706c51 100644
 --- a/screen.c
 +++ b/screen.c
-@@ -112,6 +112,9 @@ screen_reinit(struct screen *s, int check)
+@@ -109,6 +109,9 @@ screen_reinit(struct screen *s)
  	s->rupper = 0;
  	s->rlower = screen_size_y(s) - 1;
  
@@ -1585,7 +1991,7 @@ index 6b539b38..705c24af 100644
  	s->mode = MODE_CURSOR|MODE_WRAP|(s->mode & MODE_CRLF);
  
  	if (options_get_number(global_options, "extended-keys") == 2)
-@@ -375,6 +378,10 @@ screen_resize_cursor(struct screen *s, u_int sx, u_int sy, int reflow,
+@@ -351,6 +354,10 @@ screen_resize_cursor(struct screen *s, u_int sx, u_int sy, int reflow,
  	if (sy != screen_size_y(s))
  		screen_resize_y(s, sy, eat_empty, &cy);
  
@@ -1593,10 +1999,10 @@ index 6b539b38..705c24af 100644
 +	s->rleft = 0;
 +	s->rright = screen_size_x(s) - 1;
 +
- #ifdef ENABLE_SIXEL
- 	image_free_all(s);
- #endif
-@@ -841,6 +848,12 @@ screen_mode_to_string(int mode)
+ 	if (reflow)
+ 		screen_reflow(s, sx, &cx, &cy, cursor);
+ 
+@@ -803,6 +810,12 @@ screen_mode_to_string(int mode)
  		strlcat(tmp, "THEME_UPDATES,", sizeof tmp);
  	if (mode & MODE_SYNC)
  		strlcat(tmp, "SYNC,", sizeof tmp);
@@ -1609,11 +2015,476 @@ index 6b539b38..705c24af 100644
  	if (*tmp != '\0')
  		tmp[strlen(tmp) - 1] = '\0';
  	return (tmp);
+diff --git a/server-client.c b/server-client.c
+index e65c59bf..d9d620fb 100644
+--- a/server-client.c
++++ b/server-client.c
+@@ -18,7 +18,10 @@
+ 
+ #include <sys/types.h>
+ #include <sys/ioctl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/uio.h>
++#include <sys/un.h>
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -175,6 +178,7 @@ server_client_create(int fd)
+ 
+ 	c->fd = -1;
+ 	c->out_fd = -1;
++	c->oob_fd = -1;
+ 
+ 	c->queue = cmdq_new();
+ 	RB_INIT(&c->files);
+@@ -443,6 +447,11 @@ server_client_lost(struct client *c)
+ 	proc_remove_peer(c->peer);
+ 	c->peer = NULL;
+ 
++	if (c->oob_fd != -1) {
++		close(c->oob_fd);
++		c->oob_fd = -1;
++		c->oob_armed = 0;
++	}
+ 	if (c->out_fd != -1)
+ 		close(c->out_fd);
+ 	if (c->fd != -1) {
+@@ -2077,10 +2086,7 @@ out:
+ 	 * accept any more data.
+ 	 */
+ 	log_debug("%s: pane %%%u is %s", __func__, wp->id, off ? "off" : "on");
+-	if (off)
+-		bufferevent_disable(wp->event, EV_READ);
+-	else
+-		bufferevent_enable(wp->event, EV_READ);
++	window_pane_set_read(wp, !off);
+ }
+ 
+ /* Move cursor for pane prompt. */
+@@ -2667,6 +2673,7 @@ server_client_dispatch(struct imsg *imsg, void *arg)
+ 	case MSG_IDENTIFY_LONGFLAGS:
+ 	case MSG_IDENTIFY_STDIN:
+ 	case MSG_IDENTIFY_STDOUT:
++	case MSG_IDENTIFY_KITTYOOB:
+ 	case MSG_IDENTIFY_TERM:
+ 	case MSG_IDENTIFY_TERMINFO:
+ 	case MSG_IDENTIFY_TTYNAME:
+@@ -2869,6 +2876,127 @@ error:
+ }
+ 
+ /* Handle identify message. */
++/*
++ * R3T M1: registry of channels this server has EVER handshaked, keyed by
++ * the socket's identity plus the kitty process that owns the peer end.
++ * A same-window re-attach dups the SAME socketpair (the kitty child's
++ * shell keeps it alive), and kitty's channel accepts only one handshake
++ * -- a second would be parsed as payload -- so a key hit arms without
++ * handshaking. Entries are purged on fail-open (kitty side died).
++ */
++struct kittyoob_reg {
++	dev_t				 dev;
++	ino_t				 ino;
++	pid_t				 pid;
++	TAILQ_ENTRY(kittyoob_reg)	 entry;
++};
++static TAILQ_HEAD(, kittyoob_reg) kittyoob_regs =
++    TAILQ_HEAD_INITIALIZER(kittyoob_regs);
++
++static int
++server_client_kittyoob_key(int fd, struct kittyoob_reg *key)
++{
++	struct stat	 sb;
++	pid_t		 pid = 0;
++	socklen_t	 pidlen = sizeof pid;
++
++	if (fstat(fd, &sb) != 0)
++		return (-1);
++#ifdef LOCAL_PEERPID
++	if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pidlen) != 0)
++		pid = 0;
++#endif
++	key->dev = sb.st_dev;
++	key->ino = sb.st_ino;
++	key->pid = pid;
++	return (0);
++}
++
++static struct kittyoob_reg *
++server_client_kittyoob_find(const struct kittyoob_reg *key)
++{
++	struct kittyoob_reg	*reg;
++
++	TAILQ_FOREACH(reg, &kittyoob_regs, entry) {
++		if (reg->dev == key->dev && reg->ino == key->ino &&
++		    reg->pid == key->pid)
++			return (reg);
++	}
++	return (NULL);
++}
++
++void
++server_client_kittyoob_purge(int fd)
++{
++	struct kittyoob_reg	 key, *reg;
++
++	if (server_client_kittyoob_key(fd, &key) != 0)
++		return;
++	if ((reg = server_client_kittyoob_find(&key)) != NULL) {
++		TAILQ_REMOVE(&kittyoob_regs, reg, entry);
++		free(reg);
++	}
++}
++
++/*
++ * R3T M0/M1: arm the kitty OOB bulk channel for a terminal client. The
++ * 10-byte KOOB1 handshake must be the first bytes on the socket and must
++ * complete before any tty output exists, so that while armed the ENTIRE
++ * output stream rides the channel (single-stream ordering) and the pty
++ * carries only input/signals/winsize. Called lazily from the first tty
++ * output attempt (tty_out_fd) rather than at identify time so that the
++ * kitty-oob option -- loaded from the configuration file after identify
++ * -- governs even the server-starting client. Failure closes the fd,
++ * which is the sticky never-retry marker.
++ */
++void
++server_client_arm_kittyoob(struct client *c)
++{
++	static const char	 hs[10] = { 'K', 'O', 'O', 'B', '1', '\n',
++				     0, 0, 0, 0 };
++	int			 type;
++	socklen_t		 typelen = sizeof type;
++	struct kittyoob_reg	 key, *reg;
++
++	if (c->oob_fd == -1)
++		return;
++	if (!options_get_number(global_options, "kitty-oob"))
++		goto fail;
++	if (getsockopt(c->oob_fd, SOL_SOCKET, SO_TYPE, &type, &typelen) != 0 ||
++	    type != SOCK_STREAM) {
++		log_debug("client %p KITTYOOB fd %d is not a stream socket",
++		    c, c->oob_fd);
++		goto fail;
++	}
++	if (server_client_kittyoob_key(c->oob_fd, &key) != 0)
++		goto fail;
++	if (server_client_kittyoob_find(&key) != NULL) {
++		setblocking(c->oob_fd, 0);
++		c->oob_armed = 1;
++		log_debug("client %p KITTYOOB re-armed on fd %d (reused "
++		    "channel, no handshake)", c, c->oob_fd);
++		return;
++	}
++	if (write(c->oob_fd, hs, sizeof hs) != sizeof hs) {
++		log_debug("client %p KITTYOOB handshake failed: %s", c,
++		    strerror(errno));
++		goto fail;
++	}
++	reg = xcalloc(1, sizeof *reg);
++	reg->dev = key.dev;
++	reg->ino = key.ino;
++	reg->pid = key.pid;
++	TAILQ_INSERT_TAIL(&kittyoob_regs, reg, entry);
++	setblocking(c->oob_fd, 0);
++	c->oob_armed = 1;
++	log_debug("client %p KITTYOOB armed on fd %d", c, c->oob_fd);
++	return;
++
++fail:
++	close(c->oob_fd);
++	c->oob_fd = -1;
++}
++
+ static int
+ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
+ {
+@@ -2951,6 +3079,12 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
+ 		c->out_fd = imsg_get_fd(imsg);
+ 		log_debug("client %p IDENTIFY_STDOUT %d", c, c->out_fd);
+ 		break;
++	case MSG_IDENTIFY_KITTYOOB:
++		if (datalen != 0)
++			return (-1);
++		c->oob_fd = imsg_get_fd(imsg);
++		log_debug("client %p IDENTIFY_KITTYOOB %d", c, c->oob_fd);
++		break;
+ 	case MSG_IDENTIFY_ENVIRON:
+ 		if (datalen == 0 || data[datalen - 1] != '\0')
+ 			return (-1);
+@@ -3003,6 +3137,14 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
+ 			close(c->out_fd);
+ 		c->out_fd = -1;
+ 	}
++	/*
++	 * R3T M0/M1: control clients and failed tty inits never arm.
++	 * Terminal clients keep the fd for the lazy arm at first output.
++	 */
++	if (c->oob_fd != -1 && !(c->flags & CLIENT_TERMINAL)) {
++		close(c->oob_fd);
++		c->oob_fd = -1;
++	}
+ 	if (c->flags & (CLIENT_CONTROL|CLIENT_TERMINAL))
+ 		events_fire_client("client-created", c);
+ 
+diff --git a/server.c b/server.c
+index 540bfada..b0857c95 100644
+--- a/server.c
++++ b/server.c
+@@ -177,10 +177,11 @@ int
+ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
+     int lockfd, char *lockfile)
+ {
+-	int		 fd;
++	int		 fd, oobfd;
+ 	sigset_t	 set, oldset;
+ 	struct client	*c = NULL;
+ 	char		*cause = NULL;
++	const char	*oobenv, *errstr;
+ 	struct timeval	 tv = { .tv_sec = 3600 };
+ 
+ 	sigfillset(&set);
+@@ -195,6 +196,29 @@ server_start(struct tmuxproc *client, uint64_t flags, struct event_base *base,
+ 	proc_clear_signals(client, 0);
+ 	server_client_flags = flags;
+ 
++	/*
++	 * R3T M0: the daemon inherited the first client's environment and
++	 * descriptors. Drop any kitty OOB channel copy so the server never
++	 * holds an orphaned channel (it pins kitty's reader thread) and no
++	 * pane inherits the gate variables. The usable channel fd arrives
++	 * per-client via MSG_IDENTIFY_KITTYOOB instead.
++	 */
++	if ((oobenv = getenv("KITTY_TUI_OOB_FD")) != NULL) {
++		oobfd = strtonum(oobenv, 0, 0x7fffffff, &errstr);
++		if (errstr == NULL)
++			close(oobfd);
++		unsetenv("KITTY_TUI_OOB_FD");
++	}
++	unsetenv("KITTY_ENABLE_TUI_OOB");
++	/* global_environ was captured in main() before the fork; scrub the
++	 * struct too or every pane inherits the booby-trap variables. An
++	 * inherited TMUX_TUI_OOB_FD (this server running inside another
++	 * tmux's pane) is equally stale here: panes get FRESH offers. */
++	environ_unset(global_environ, "KITTY_TUI_OOB_FD");
++	environ_unset(global_environ, "KITTY_ENABLE_TUI_OOB");
++	unsetenv("TMUX_TUI_OOB_FD");
++	environ_unset(global_environ, "TMUX_TUI_OOB_FD");
++
+ 	if (event_reinit(base) != 0)
+ 		fatalx("event_reinit failed");
+ 	server_proc = proc_start("server");
+diff --git a/session.c b/session.c
+index 02d20e60..00d1beda 100644
+--- a/session.c
++++ b/session.c
+@@ -249,6 +249,7 @@ void
+ session_update_activity(struct session *s, struct timeval *from)
+ {
+ 	struct timeval	 tv;
++	long long	 lock;
+ 
+ 	if (from == NULL)
+ 		gettimeofday(&s->activity_time, NULL);
+@@ -265,9 +266,11 @@ session_update_activity(struct session *s, struct timeval *from)
+ 		evtimer_set(&s->lock_timer, session_lock_timer, s);
+ 
+ 	if (s->attached != 0) {
++		lock = options_get_number(s->options, "lock-after-time");
+ 		timerclear(&tv);
+-		tv.tv_sec = options_get_number(s->options, "lock-after-time");
+-		if (tv.tv_sec != 0)
++		tv.tv_sec = lock / 1000;
++		tv.tv_usec = (lock % 1000) * 1000;
++		if (lock != 0)
+ 			evtimer_add(&s->lock_timer, &tv);
+ 	}
+ }
+diff --git a/spawn.c b/spawn.c
+index 2219c0fb..fbaa25e0 100644
+--- a/spawn.c
++++ b/spawn.c
+@@ -17,9 +17,11 @@
+  */
+ 
+ #include <sys/types.h>
++#include <sys/socket.h>
+ #include <sys/wait.h>
+ 
+ #include <errno.h>
++#include <fcntl.h>
+ #include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -254,8 +256,9 @@ spawn_pane(struct spawn_context *sc, char **cause)
+ 	char			**argv, *cp, **argvp, *argv0, *cwd, *new_cwd;
+ 	char			  path[PATH_MAX];
+ 	const char		 *cmd, *tmp, *home = find_home();
++	int			  oob_pair[2] = { -1, -1 };
+ 	const char		 *actual_cwd = NULL;
+-	int			  argc;
++	int			  argc, retries;
+ 	u_int			  idx;
+ 	struct termios		  now;
+ 	u_int			  hlimit;
+@@ -480,8 +483,32 @@ spawn_pane(struct spawn_context *sc, char **cause)
+ 	else if (chdir("/") == 0)
+ 		actual_cwd = "/";
+ 
++	/*
++	 * R3T M2: offer the pane a kitty OOB bulk channel. The child end is
++	 * dup2'd to fd 3 between fork and closefrom, so TMUX_TUI_OOB_FD can
++	 * be a static "3". A pane that never uses the channel costs one idle
++	 * socketpair; a respawn drops any previous channel first.
++	 */
++	if (new_wp->oob_fd != -1) {
++		close(new_wp->oob_fd);
++		new_wp->oob_fd = -1;
++	}
++	if (options_get_number(global_options, "kitty-oob-pane")) {
++		if (socketpair(AF_UNIX, SOCK_STREAM, 0, oob_pair) != 0)
++			oob_pair[0] = oob_pair[1] = -1;
++		else
++			environ_set(child, "TMUX_TUI_OOB_FD", 0, "3");
++	}
++
+ 	/* Fork the new process. */
+-	new_wp->pid = fdforkpty(ptm_fd, &new_wp->fd, new_wp->tty, NULL, &ws);
++	for (retries = 0; ; retries++) {
++		new_wp->pid = fdforkpty(ptm_fd, &new_wp->fd, new_wp->tty, NULL,
++		    &ws);
++		if (new_wp->pid != -1 || errno != ENXIO || retries == 10)
++			break;
++		/* macOS may race the ptmx slot table after closing the master. */
++		usleep(20000);
++	}
+ 	if (new_wp->pid == -1) {
+ 		xasprintf(cause, "fork failed: %s", strerror(errno));
+ 		if (actual_cwd != NULL &&
+@@ -489,6 +516,10 @@ spawn_pane(struct spawn_context *sc, char **cause)
+ 		    (home == NULL || chdir(home) != 0))
+ 			chdir("/");
+ 		new_wp->fd = -1;
++		if (oob_pair[0] != -1) {
++			close(oob_pair[0]);
++			close(oob_pair[1]);
++		}
+ 		if (~sc->flags & SPAWN_RESPAWN) {
+ 			server_client_remove_pane(new_wp);
+ 			layout_close_pane(new_wp);
+@@ -504,6 +535,12 @@ spawn_pane(struct spawn_context *sc, char **cause)
+ 	 * directory back.
+ 	 */
+ 	if (new_wp->pid != 0) {
++		if (oob_pair[1] != -1)
++			close(oob_pair[1]);
++		if (oob_pair[0] != -1) {
++			fcntl(oob_pair[0], F_SETFD, FD_CLOEXEC);
++			new_wp->oob_fd = oob_pair[0];
++		}
+ 		if (actual_cwd != NULL &&
+ 		    chdir(path) != 0 &&
+ 		    (home == NULL || chdir(home) != 0))
+@@ -547,8 +584,10 @@ spawn_pane(struct spawn_context *sc, char **cause)
+ 		_exit(1);
+ 
+ 	/* Clean up file descriptors and signals and update the environment. */
++	if (oob_pair[1] != -1 && dup2(oob_pair[1], 3) == -1)
++		_exit(1);
+ 	proc_clear_signals(server_proc, 1);
+-	closefrom(STDERR_FILENO + 1);
++	closefrom(oob_pair[1] != -1 ? 4 : STDERR_FILENO + 1);
+ 	sigprocmask(SIG_SETMASK, &oldset, NULL);
+ 	log_close();
+ 	environ_push(child);
+diff --git a/status.c b/status.c
+index 7e3eb32d..c31c20b5 100644
+--- a/status.c
++++ b/status.c
+@@ -40,6 +40,7 @@ status_timer_callback(__unused int fd, __unused short events, void *arg)
+ 	struct client	*c = arg;
+ 	struct session	*s = c->session;
+ 	struct timeval	 tv;
++	long long	 interval;
+ 
+ 	evtimer_del(&c->status.timer);
+ 
+@@ -49,12 +50,14 @@ status_timer_callback(__unused int fd, __unused short events, void *arg)
+ 	if (c->message_string == NULL && c->prompt == NULL)
+ 		c->flags |= CLIENT_REDRAWSTATUS;
+ 
++	interval = options_get_number(s->options, "status-interval");
+ 	timerclear(&tv);
+-	tv.tv_sec = options_get_number(s->options, "status-interval");
++	tv.tv_sec = interval / 1000;
++	tv.tv_usec = (interval % 1000) * 1000;
+ 
+-	if (tv.tv_sec != 0)
++	if (interval != 0)
+ 		evtimer_add(&c->status.timer, &tv);
+-	log_debug("client %p, status interval %d", c, (int)tv.tv_sec);
++	log_debug("client %p, status interval %lldms", c, interval);
+ }
+ 
+ /* Start status timer for client. */
+diff --git a/tmux-protocol.h b/tmux-protocol.h
+index 396f10bc..a54f7d3a 100644
+--- a/tmux-protocol.h
++++ b/tmux-protocol.h
+@@ -40,6 +40,13 @@ enum msgtype {
+ 	MSG_IDENTIFY_LONGFLAGS,
+ 	MSG_IDENTIFY_TERMINFO,
+ 
++	/*
++	 * Local extension, sent without a protocol version bump: a server that
++	 * does not know it ignores the message and closes the passed fd. The
++	 * explicit value keeps it clear of identify messages added upstream.
++	 */
++	MSG_IDENTIFY_KITTYOOB = 190,
++
+ 	MSG_COMMAND = 200,
+ 	MSG_DETACH,
+ 	MSG_DETACHKILL,
+diff --git a/tmux.1 b/tmux.1
+index 5d468831..a86181ca 100644
+--- a/tmux.1
++++ b/tmux.1
+@@ -4705,6 +4705,31 @@ options, the
+ .Sx STYLES
+ section.
+ .Pp
++.Em Number Ns -type
++options which hold a length of time accept an optional unit after the value:
++.Ic ms
++(milliseconds),
++.Ic s
++(seconds),
++.Ic m
++(minutes) or
++.Ic h
++(hours).
++Without a unit the value is in the unit shown for the option by
++.Ic customize\-mode ,
++which is milliseconds for most options but seconds for
++.Ic lock\-after\-time
++and
++.Ic status\-interval ;
++so, for example,
++.Ql set \-g status\-interval 500ms
++updates the status line twice a second while
++.Ql set \-g status\-interval 5
++updates it every five seconds.
++.Ic show\-options
++prints such a value in the option's own unit if it can be given exactly in it
++and in milliseconds otherwise.
++.Pp
+ The
+ .Nm
+ server has a set of global server options which do not apply to any particular
 diff --git a/tmux.h b/tmux.h
-index 877aee7c..f876579e 100644
+index 774e2974..08a0081f 100644
 --- a/tmux.h
 +++ b/tmux.h
-@@ -690,6 +690,9 @@ enum tty_code_code {
+@@ -713,6 +713,9 @@ enum tty_code_code {
  #define MODE_KEYS_EXTENDED_2 0x40000
  #define MODE_THEME_UPDATES 0x80000
  #define MODE_SYNC 0x100000
@@ -1623,7 +2494,7 @@ index 877aee7c..f876579e 100644
  
  #define ALL_MODES 0xffffff
  #define ALL_MOUSE_MODES (MODE_MOUSE_STANDARD|MODE_MOUSE_BUTTON|MODE_MOUSE_ALL)
-@@ -1061,6 +1064,9 @@ struct screen {
+@@ -1092,6 +1095,9 @@ struct screen {
  	u_int				 rupper;  /* scroll region top */
  	u_int				 rlower;  /* scroll region bottom */
  
@@ -1633,7 +2504,30 @@ index 877aee7c..f876579e 100644
  	int				 mode;
  	int				 default_mode;
  
-@@ -1852,6 +1858,8 @@ struct tty_ctx {
+@@ -1399,6 +1405,13 @@ struct window_pane {
+ 	struct style_line_entry border_status_line;
+ 
+ 	int		 pipe_fd;
++	/* R3T M2: kitty OOB bulk channel offered to the pane child. */
++	int		 oob_fd;
++	struct bufferevent *oob_event;
++	int		 oob_broken;
++	u_int		 oob_reads;
++	uint64_t	 oob_bytes;
++	u_int		 pty_reads;
+ 	pid_t		 pipe_pid;
+ 	struct bufferevent *pipe_event;
+ 	struct window_pane_offset pipe_offset;
+@@ -1813,6 +1826,8 @@ struct tty {
+ 	struct event	 event_in;
+ 	struct evbuffer	*in;
+ 	struct event	 event_out;
++	/* R3T M1: writability event for the kitty OOB channel fd. */
++	struct event	 event_oob;
+ 	struct evbuffer	*out;
+ 	struct event	 timer;
+ 	size_t		 discarded;
+@@ -1922,6 +1937,8 @@ struct tty_ctx {
  
  	u_int			 orupper;
  	u_int			 orlower;
@@ -1642,7 +2536,44 @@ index 877aee7c..f876579e 100644
  
  	/* Target region (usually pane) offset and size. */
  	int			 xoff;
-@@ -3522,6 +3530,8 @@ void	 grid_view_clear_history(struct grid *, u_int);
+@@ -2247,6 +2264,10 @@ struct client {
+ 	pid_t			 pid;
+ 	int			 fd;
+ 	int			 out_fd;
++	/* R3T M0: kitty OOB bulk channel (opt-in, terminal clients only). */
++	int			 oob_fd;
++	int			 oob_armed;
++	int			 oob_failopens;
+ 	struct event		 event;
+ 	int			 retval;
+ 
+@@ -2493,6 +2514,7 @@ enum options_table_type {
+ #define OPTIONS_TABLE_IS_HOOK 0x2
+ #define OPTIONS_TABLE_IS_STYLE 0x4
+ #define OPTIONS_TABLE_IS_COLOUR 0x8
++#define OPTIONS_TABLE_IS_TIME 0x10
+ 
+ struct options_table_entry {
+ 	const char		 *name;
+@@ -2845,6 +2867,8 @@ struct options_entry *options_empty(struct options *,
+ struct options_entry *options_default(struct options *,
+ 		     const struct options_table_entry *);
+ char		*options_default_to_string(const struct options_table_entry *);
++const char	*options_value_unit(const struct options_table_entry *,
++		     const char *);
+ const char	*options_name(struct options_entry *);
+ struct options	*options_owner(struct options_entry *);
+ void		*options_get_monitor_data(struct options_entry *);
+@@ -3354,6 +3378,8 @@ int	 server_client_open(struct client *, char **);
+ void	 server_client_unref(struct client *);
+ void	 server_client_set_session(struct client *, struct session *);
+ void	 server_client_lost(struct client *);
++void	 server_client_arm_kittyoob(struct client *);
++void	 server_client_kittyoob_purge(int);
+ void	 server_client_suspend(struct client *);
+ void	 server_client_detach(struct client *, enum msgtype);
+ void	 server_client_exec(struct client *, const char *);
+@@ -3588,6 +3614,8 @@ void	 grid_view_clear_history(struct grid *, u_int);
  void	 grid_view_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
  void	 grid_view_scroll_region_up(struct grid *, u_int, u_int, u_int);
  void	 grid_view_scroll_region_down(struct grid *, u_int, u_int, u_int);
@@ -1651,7 +2582,7 @@ index 877aee7c..f876579e 100644
  void	 grid_view_insert_lines(struct grid *, u_int, u_int, u_int);
  void	 grid_view_insert_lines_region(struct grid *, u_int, u_int, u_int,
  	     u_int);
-@@ -3529,7 +3539,11 @@ void	 grid_view_delete_lines(struct grid *, u_int, u_int, u_int);
+@@ -3595,7 +3623,11 @@ void	 grid_view_delete_lines(struct grid *, u_int, u_int, u_int);
  void	 grid_view_delete_lines_region(struct grid *, u_int, u_int, u_int,
  	     u_int);
  void	 grid_view_insert_cells(struct grid *, u_int, u_int, u_int, u_int);
@@ -1663,7 +2594,7 @@ index 877aee7c..f876579e 100644
  char	*grid_view_string_cells(struct grid *, u_int, u_int, u_int);
  
  /* screen-write.c */
-@@ -3588,6 +3602,7 @@ void	 screen_write_clearstartofline(struct screen_write_ctx *, u_int);
+@@ -3655,6 +3687,7 @@ void	 screen_write_clearstartofline(struct screen_write_ctx *, u_int);
  void	 screen_write_cursormove(struct screen_write_ctx *, int, int, int);
  void	 screen_write_reverseindex(struct screen_write_ctx *, u_int);
  void	 screen_write_scrollregion(struct screen_write_ctx *, u_int, u_int);
@@ -1671,7 +2602,15 @@ index 877aee7c..f876579e 100644
  void	 screen_write_linefeed(struct screen_write_ctx *, int, u_int);
  void	 screen_write_scrollup(struct screen_write_ctx *, u_int, u_int);
  void	 screen_write_scrolldown(struct screen_write_ctx *, u_int, u_int);
-@@ -3784,6 +3799,8 @@ int		 window_pane_get_bg_control_client(struct window_pane *);
+@@ -3749,6 +3782,7 @@ struct window	*window_find_by_id(u_int);
+ void		 window_update_activity(struct window *);
+ struct window	*window_create(u_int, u_int, u_int, u_int);
+ void		 window_pane_set_event(struct window_pane *);
++void		 window_pane_set_read(struct window_pane *, int);
+ void		 window_pane_utmp_add(struct window_pane *);
+ void		 window_pane_utmp_remove(struct window_pane *);
+ void		 window_pane_wait_finish(struct window_pane *);
+@@ -3860,6 +3894,8 @@ int		 window_pane_get_bg_control_client(struct window_pane *);
  int		 window_get_bg_client(struct window_pane *);
  enum client_theme window_pane_get_theme(struct window_pane *);
  void		 window_pane_send_theme_update(struct window_pane *);
@@ -1680,7 +2619,7 @@ index 877aee7c..f876579e 100644
  enum pane_lines	 window_pane_get_pane_lines(struct window_pane *);
  enum pane_lines	 window_get_pane_lines(struct window *);
  int		 window_get_pane_status(struct window *);
-@@ -4092,6 +4109,8 @@ int		 utf8_is_vs(const struct utf8_data *);
+@@ -4185,6 +4221,8 @@ int		 utf8_is_vs(const struct utf8_data *);
  int		 utf8_is_hangul_filler(const struct utf8_data *);
  int		 utf8_should_combine(const struct utf8_data *,
  		    const struct utf8_data *);
@@ -1690,26 +2629,173 @@ index 877aee7c..f876579e 100644
  		    const struct utf8_data *);
  
 diff --git a/tty.c b/tty.c
-index a0d21273..1da59f10 100644
+index aa324b35..56a9e9fa 100644
 --- a/tty.c
 +++ b/tty.c
-@@ -1720,6 +1720,7 @@ tty_cmd_insertline(struct tty *tty, const struct tty_ctx *ctx)
- 	struct client	*c = tty->client;
+@@ -248,6 +248,53 @@ tty_block_maybe(struct tty *tty)
+ 	return (1);
+ }
  
++/*
++ * R3T M0: while the kitty OOB channel is armed, every output byte goes
++ * through it and the pty carries no output at all (single-stream ordering;
++ * kitty drains the channel into the same parse arena as the pty).
++ */
++static int
++tty_out_fd(struct tty *tty)
++{
++	struct client	*c = tty->client;
++
++	if (c->oob_fd != -1 && !c->oob_armed)
++		server_client_arm_kittyoob(c);
++	if (c->oob_armed && c->oob_fd != -1)
++		return (c->oob_fd);
++	return (c->fd);
++}
++
++/* R3T M1: writability waits must watch whichever fd output rides on. */
++static struct event *
++tty_out_event(struct tty *tty)
++{
++	struct client	*c = tty->client;
++
++	if (c->oob_armed && c->oob_fd != -1)
++		return (&tty->event_oob);
++	return (&tty->event_out);
++}
++
++/* R3T M0 sticky fail-open: the channel died; fall back to the tty for
++ * good. Unwritten bytes stay buffered, so output resumes on c->fd at the
++ * exact unwritten offset. Never re-arms. */
++static void
++tty_oob_failopen(struct tty *tty)
++{
++	struct client	*c = tty->client;
++
++	log_debug("%s: kitty OOB channel failed (%s), falling back to tty",
++	    c->name, strerror(errno));
++	if (event_initialized(&tty->event_oob))
++		event_del(&tty->event_oob);
++	server_client_kittyoob_purge(c->oob_fd);
++	close(c->oob_fd);
++	c->oob_fd = -1;
++	c->oob_armed = 0;
++	c->oob_failopens++;
++}
++
+ static void
+ tty_write_callback(__unused int fd, __unused short events, void *data)
+ {
+@@ -256,9 +303,19 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
+ 	size_t		 size = EVBUFFER_LENGTH(tty->out);
+ 	int		 nwrite;
+ 
+-	nwrite = evbuffer_write(tty->out, c->fd);
+-	if (nwrite == -1)
++	nwrite = evbuffer_write(tty->out, tty_out_fd(tty));
++	if (nwrite == -1) {
++		if (c->oob_armed) {
++			if (errno == EAGAIN || errno == EINTR) {
++				event_add(tty_out_event(tty), NULL);
++				return;
++			}
++			tty_oob_failopen(tty);
++		}
++		if (EVBUFFER_LENGTH(tty->out) != 0)
++			event_add(tty_out_event(tty), NULL);
+ 		return;
++	}
+ 	log_debug("%s: wrote %d bytes (of %zu)", c->name, nwrite, size);
+ 
+ 	if (c->redraw > 0) {
+@@ -272,7 +329,7 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
+ 		return;
+ 
+ 	if (EVBUFFER_LENGTH(tty->out) != 0)
+-		event_add(&tty->event_out, NULL);
++		event_add(tty_out_event(tty), NULL);
+ }
+ 
+ int
+@@ -301,6 +358,9 @@ tty_open(struct tty *tty, char **cause)
+ 		fatal("out of memory");
+ 
+ 	event_set(&tty->event_out, c->fd, EV_WRITE, tty_write_callback, tty);
++	if (c->oob_fd != -1)
++		event_set(&tty->event_oob, c->oob_fd, EV_WRITE,
++		    tty_write_callback, tty);
+ 	tty->out = evbuffer_new();
+ 	if (tty->out == NULL)
+ 		fatal("out of memory");
+@@ -488,6 +548,8 @@ tty_stop_tty(struct tty *tty)
+ 
+ 	event_del(&tty->event_in);
+ 	event_del(&tty->event_out);
++	if (event_initialized(&tty->event_oob))
++		event_del(&tty->event_oob);
+ 
+ 	/*
+ 	 * Be flexible about error handling and try not kill the server just
+@@ -555,6 +617,8 @@ tty_close(struct tty *tty)
+ 		event_del(&tty->event_in);
+ 		evbuffer_free(tty->out);
+ 		event_del(&tty->event_out);
++		if (event_initialized(&tty->event_oob))
++			event_del(&tty->event_oob);
+ 
+ 		tty_term_free(tty->term);
+ 		tty_keys_free(tty);
+@@ -610,14 +674,20 @@ tty_raw(struct tty *tty, const char *s)
+ 
+ 	slen = strlen(s);
+ 	for (i = 0; i < 5; i++) {
+-		n = write(c->fd, s, slen);
++		n = write(tty_out_fd(tty), s, slen);
+ 		if (n >= 0) {
+ 			s += n;
+ 			slen -= n;
+ 			if (slen == 0)
+ 				break;
+-		} else if (n == -1 && errno != EAGAIN)
++		} else if (n == -1 && errno != EAGAIN) {
++			if (c->oob_armed) {
++				/* R3T M0: fail open and retry on the tty. */
++				tty_oob_failopen(tty);
++				continue;
++			}
+ 			break;
++		}
+ 		usleep(100);
+ 	}
+ }
+@@ -684,8 +754,8 @@ tty_add(struct tty *tty, const char *buf, size_t len)
+ 	if (tty_log_fd != -1)
+ 		write(tty_log_fd, buf, len);
+ 	if ((tty->flags & TTY_STARTED) &&
+-	    !event_pending(&tty->event_out, EV_WRITE, NULL))
+-		event_add(&tty->event_out, NULL);
++	    !event_pending(tty_out_event(tty), EV_WRITE, NULL))
++		event_add(tty_out_event(tty), NULL);
+ }
+ 
+ void
+@@ -1619,6 +1689,7 @@ void
+ tty_cmd_insertline(struct tty *tty, const struct tty_ctx *ctx)
+ {
  	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
 +	    ctx->orleft != 0 || ctx->orright != ctx->sx - 1 ||
  	    !tty_full_width(tty, ctx) ||
  	    tty_fake_bce(tty, &ctx->defaults, ctx->bg) ||
  	    !tty_term_has(tty->term, TTYC_CSR) ||
-@@ -1747,6 +1748,7 @@ tty_cmd_deleteline(struct tty *tty, const struct tty_ctx *ctx)
- 	struct client	*c = tty->client;
- 
+@@ -1643,6 +1714,7 @@ void
+ tty_cmd_deleteline(struct tty *tty, const struct tty_ctx *ctx)
+ {
  	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
 +	    ctx->orleft != 0 || ctx->orright != ctx->sx - 1 ||
  	    !tty_full_width(tty, ctx) ||
  	    tty_fake_bce(tty, &ctx->defaults, ctx->bg) ||
  	    !tty_term_has(tty->term, TTYC_CSR) ||
-@@ -1836,6 +1838,7 @@ tty_cmd_linefeed(struct tty *tty, const struct tty_ctx *ctx)
+@@ -1728,6 +1800,7 @@ tty_cmd_linefeed(struct tty *tty, const struct tty_ctx *ctx)
  		return;
  
  	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
@@ -1717,7 +2803,7 @@ index a0d21273..1da59f10 100644
  	    (!tty_full_width(tty, ctx) && !tty_use_margin(tty)) ||
  	    tty_fake_bce(tty, &ctx->defaults, 8) ||
  	    !tty_term_has(tty->term, TTYC_CSR) ||
-@@ -1876,6 +1879,7 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
+@@ -1768,6 +1841,7 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
  	u_int			 i;
  
  	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
@@ -1726,10 +2812,10 @@ index a0d21273..1da59f10 100644
  	    tty_fake_bce(tty, &ctx->defaults, 8) ||
  	    !tty_term_has(tty->term, TTYC_CSR) ||
 diff --git a/utf8-combined.c b/utf8-combined.c
-index 02abc351..502ac889 100644
+index 78a34074..e6910b86 100644
 --- a/utf8-combined.c
 +++ b/utf8-combined.c
-@@ -310,3 +310,32 @@ hanguljamo_check_state(const struct utf8_data *p_ud, const struct utf8_data *ud)
+@@ -316,3 +316,32 @@ hanguljamo_check_state(const struct utf8_data *p_ud, const struct utf8_data *ud)
  	}
  	return (HANGULJAMO_STATE_NOT_HANGULJAMO);
  }
@@ -1762,11 +2848,118 @@ index 02abc351..502ac889 100644
 +	return (0);
 +}
 +#endif
+diff --git a/window-customize.c b/window-customize.c
+index f482031b..af8d85a9 100644
+--- a/window-customize.c
++++ b/window-customize.c
+@@ -670,6 +670,26 @@ window_customize_build_array(struct window_customize_modedata *data,
+ 	return (count);
+ }
+ 
++/*
++ * Get the unit to show after an option value. Time options write their own
++ * unit when the value cannot be given in the default one, so there is nothing
++ * to add in that case.
++ */
++static const char *
++window_customize_unit(const struct options_table_entry *oe, const char *value,
++    const char **space)
++{
++	const char	*unit;
++
++	unit = options_value_unit(oe, value);
++	if (unit == NULL) {
++		*space = "";
++		return ("");
++	}
++	*space = " ";
++	return (unit);
++}
++
+ static u_int
+ window_customize_build_option(struct window_customize_modedata *data,
+     struct mode_tree_item *top, enum window_customize_scope scope,
+@@ -680,6 +700,7 @@ window_customize_build_option(struct window_customize_modedata *data,
+ 	const struct options_table_entry	*oe = options_table_entry(o);
+ 	struct options				*oo = options_owner(o);
+ 	const char				*name = options_name(o);
++	const char				*unit;
+ 	struct window_customize_itemdata	*item;
+ 	char					*text, *expanded, *value;
+ 	int					 global = 0, array = 0;
+@@ -726,11 +747,6 @@ window_customize_build_option(struct window_customize_modedata *data,
+ 	format_add(ft, "option_scope", "%s", text);
+ 	free(text);
+ 
+-	if (oe != NULL && oe->unit != NULL)
+-		format_add(ft, "option_unit", "%s", oe->unit);
+-	else
+-		format_add(ft, "option_unit", "%s", "");
+-
+ 	if (is_monitor) {
+ 		value = hooks_monitor_to_string(o);
+ 		if (value != NULL) {
+@@ -744,8 +760,11 @@ window_customize_build_option(struct window_customize_modedata *data,
+ 	if (!array) {
+ 		value = options_to_string(o, NULL, 0);
+ 		format_add(ft, "option_value", "%s", value);
++		unit = options_value_unit(oe, value);
+ 		free(value);
+-	}
++	} else
++		unit = options_value_unit(oe, NULL);
++	format_add(ft, "option_unit", "%s", unit == NULL ? "" : unit);
+ 
+ 	if (filter != NULL) {
+ 		expanded = format_expand(ft, filter);
+@@ -1235,10 +1254,6 @@ window_customize_draw_option(struct window_customize_modedata *data,
+ 	is_user_hook = (*name == '@' && hooks_is_event(name));
+ 	is_any_hook = (is_hook || is_monitor || is_user_hook);
+ 
+-	if (oe != NULL && oe->unit != NULL) {
+-		space = " ";
+-		unit = oe->unit;
+-	}
+ 	ft = format_create_from_state(NULL, NULL, &fs);
+ 
+ 	if (oe == NULL || oe->text == NULL) {
+@@ -1328,6 +1343,7 @@ monitor:
+ 		goto out;
+ 
+ 	value = options_to_string(o, array_key, 0);
++	unit = window_customize_unit(oe, value, &space);
+ 	if (oe != NULL && array_key == NULL) {
+ 		default_value = options_default_to_string(oe);
+ 		if (strcmp(default_value, value) == 0) {
+@@ -1399,6 +1415,7 @@ monitor:
+ 			goto out;
+ 	}
+ 	if (default_value != NULL) {
++		unit = window_customize_unit(oe, default_value, &space);
+ 		if (!window_customize_write_value(ctx, cx, sx, sy - (s->cy - cy),
+ 		    0, "The default is: ", "%s%s%s", default_value, space, unit))
+ 			goto out;
+@@ -1432,6 +1449,7 @@ monitor:
+ 		if (parent != NULL) {
+ 			free(value);
+ 			value = options_to_string(parent, NULL, 0);
++			unit = window_customize_unit(oe, value, &space);
+ 			xsnprintf(label, sizeof label,
+ 			    "Window value (from window %u): ", fs.wl->idx);
+ 			if (!window_customize_write_value(ctx, s->cx, sx,
+@@ -1445,6 +1463,7 @@ monitor:
+ 		if (parent != NULL) {
+ 			free(value);
+ 			value = options_to_string(parent, NULL, 0);
++			unit = window_customize_unit(oe, value, &space);
+ 			if (!window_customize_write_value(ctx, s->cx, sx,
+ 			    sy - (s->cy - cy), 0, "Global value: ", "%s%s%s",
+ 			    value, space, unit))
 diff --git a/window.c b/window.c
-index abeb87a1..7e0d104f 100644
+index 5a9d1772..9f2f3d60 100644
 --- a/window.c
 +++ b/window.c
-@@ -607,6 +607,32 @@ window_pane_send_resize(struct window_pane *wp, u_int sx, u_int sy)
+@@ -623,6 +623,32 @@ window_pane_send_resize(struct window_pane *wp, u_int sx, u_int sy)
  		if (errno != EINVAL && errno != ENXIO)
  #endif
  		fatal("ioctl failed");
@@ -1799,3 +2992,124 @@ index abeb87a1..7e0d104f 100644
  }
  
  int
+@@ -1484,6 +1510,7 @@ window_pane_create(struct window *w, u_int sx, u_int sy, u_int hlimit)
+ 	wp->sy = sy;
+ 
+ 	wp->pipe_fd = -1;
++	wp->oob_fd = -1;
+ 
+ 	wp->control_bg = -1;
+ 	wp->control_fg = -1;
+@@ -1663,6 +1690,14 @@ window_pane_destroy(struct window_pane *wp)
+ 		close(wp->pipe_fd);
+ 		wp->pipe_fd = -1;
+ 	}
++	if (wp->oob_event != NULL) {
++		bufferevent_free(wp->oob_event);
++		wp->oob_event = NULL;
++	}
++	if (wp->oob_fd != -1) {
++		close(wp->oob_fd);
++		wp->oob_fd = -1;
++	}
+ 
+ 	if (event_initialized(&wp->resize_timer))
+ 		event_del(&wp->resize_timer);
+@@ -1706,6 +1741,7 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
+ 	size_t				 new_size;
+ 	struct client			*c;
+ 
++	wp->pty_reads++;
+ 	if (wp->pipe_fd != -1) {
+ 		new_data = window_pane_get_new_data(wp, wpo, &new_size);
+ 		if (new_size > 0) {
+@@ -1720,7 +1756,64 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
+ 			control_write_output(c, wp);
+ 	}
+ 	input_parse_pane(wp);
+-	bufferevent_disable(wp->event, EV_READ);
++	window_pane_set_read(wp, 0);
++}
++
++static void
++window_pane_oob_failopen(struct window_pane *wp, const char *why)
++{
++	log_debug("%%%u pane OOB channel failed (%s), pty only", wp->id, why);
++	bufferevent_free(wp->oob_event);
++	wp->oob_event = NULL;
++	close(wp->oob_fd);
++	wp->oob_fd = -1;
++	wp->oob_broken = 1;
++}
++
++/*
++ * R3T M2: channel bytes go straight to the parser. A bufferevent's input
++ * buffer is add-frozen so they cannot be merged into wp->event->input;
++ * ordering is still a single domain (one event loop, parse-on-arrival for
++ * both sources) and the shared read-gate below covers both fds. Known
++ * limitation: pipe-pane and control-mode fanout see only pty bytes.
++ */
++static void
++window_pane_oob_read_callback(__unused struct bufferevent *bufev, void *data)
++{
++	struct window_pane	*wp = data;
++	struct evbuffer		*in = wp->oob_event->input;
++	size_t			 len;
++
++	if ((len = EVBUFFER_LENGTH(in)) > 0) {
++		wp->oob_reads++;
++		wp->oob_bytes += len;
++		input_parse_buffer(wp, evbuffer_pullup(in, len), len);
++		evbuffer_drain(in, len);
++		window_pane_set_read(wp, 0);
++	}
++}
++
++static void
++window_pane_oob_error_callback(__unused struct bufferevent *bufev,
++    __unused short what, void *data)
++{
++	struct window_pane	*wp = data;
++
++	window_pane_oob_failopen(wp, "eof or error");
++}
++
++void
++window_pane_set_read(struct window_pane *wp, int on)
++{
++	if (on) {
++		bufferevent_enable(wp->event, EV_READ);
++		if (wp->oob_event != NULL)
++			bufferevent_enable(wp->oob_event, EV_READ);
++	} else {
++		bufferevent_disable(wp->event, EV_READ);
++		if (wp->oob_event != NULL)
++			bufferevent_disable(wp->oob_event, EV_READ);
++	}
+ }
+ 
+ static void
+@@ -1748,6 +1841,23 @@ window_pane_set_event(struct window_pane *wp)
+ 	wp->ictx = input_init(wp, &wp->palette);
+ 
+ 	bufferevent_enable(wp->event, EV_READ|EV_WRITE);
++
++	/* R3T M2: respawn calls here again -- drop any previous channel. */
++	if (wp->oob_event != NULL) {
++		bufferevent_free(wp->oob_event);
++		wp->oob_event = NULL;
++	}
++	if (wp->oob_fd != -1) {
++		setblocking(wp->oob_fd, 0);
++		wp->oob_broken = 0;
++		wp->oob_event = bufferevent_new(wp->oob_fd,
++		    window_pane_oob_read_callback, NULL,
++		    window_pane_oob_error_callback, wp);
++		if (wp->oob_event == NULL)
++			fatalx("out of memory");
++		bufferevent_set_max_single_read(wp->oob_event, 65536);
++		bufferevent_enable(wp->oob_event, EV_READ);
++	}
+ }
+ 
+ void
