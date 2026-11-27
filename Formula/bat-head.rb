@@ -11,6 +11,13 @@ class BatHead < Formula
   depends_on "oniguruma" => :build
   depends_on "zlib" => :build
 
+  def fetch
+    root_dir = Hardware::CPU.intel? ? "/usr" : "/opt"
+    ENV.append_path "PATH", "#{root_dir}/local/rust/rustup/bin"
+    ENV["RUSTUP_HOME"] = "#{root_dir}/local/rust/rustup"
+    system "rustup", "run", "nightly", "cargo", "fetch", *std_cargo_fetch_args
+  end
+
   def install
     root_dir = Hardware::CPU.intel? ? "/usr" : "/opt"
     ENV.append_path "PATH", "#{root_dir}/local/rust/rustup/bin"

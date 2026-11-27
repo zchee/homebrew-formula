@@ -6,6 +6,13 @@ class HyperfineHead < Formula
 
   env :std
 
+  def fetch
+    root_dir = Hardware::CPU.intel? ? "/usr" : "/opt"
+    ENV.append_path "PATH", "#{root_dir}/local/rust/rustup/bin"
+    ENV["RUSTUP_HOME"] = "#{root_dir}/local/rust/rustup"
+    system "rustup", "run", "nightly", "cargo", "fetch", *std_cargo_fetch_args
+  end
+
   def install
     root_dir = Hardware::CPU.intel? ? "/usr" : "/opt"
     ENV.append_path "PATH", "#{root_dir}/local/rust/rustup/bin"
@@ -32,7 +39,7 @@ class HyperfineHead < Formula
 
     ENV["SHELL_COMPLETIONS_DIR"] = buildpath
 
-    system "rustup", "run", "nightly", "cargo", "install", "--verbose", "--locked", "--root=#{prefix}", "--path=."
+    system "rustup", "run", "nightly", "cargo", "install", "--verbose", *std_cargo_args
 
     bash_completion.install "hyperfine.bash" => "hyperfine"
     fish_completion.install "hyperfine.fish"

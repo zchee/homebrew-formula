@@ -8,6 +8,13 @@ class FdHead < Formula
 
   conflicts_with "fdclone", because: "both install `fd` binaries"
 
+  def fetch
+    root_dir = Hardware::CPU.intel? ? "/usr" : "/opt"
+    ENV.append_path "PATH", "#{root_dir}/local/rust/rustup/bin"
+    ENV["RUSTUP_HOME"] = "#{root_dir}/local/rust/rustup"
+    system "rustup", "run", "nightly", "cargo", "fetch", *std_cargo_fetch_args
+  end
+
   def install
     root_dir = Hardware::CPU.intel? ? "/usr" : "/opt"
     ENV.append_path "PATH", "#{root_dir}/local/rust/rustup/bin"
@@ -34,7 +41,7 @@ class FdHead < Formula
 
     inreplace "Cargo.toml", 'not(target_os = "macos"), ', ""
     ENV["JEMALLOC_SYS_WITH_LG_PAGE"] = "16" if Hardware::CPU.arm?
-    system "rustup", "run", "nightly", "cargo", "install", "--locked", "--root=#{prefix}", "--path=.", "--features=use-jemalloc,completions"
+    system "rustup", "run", "nightly", "cargo", "install", "--verbose", *std_cargo_args(features: "use-jemalloc,completions")
 
     generate_completions_from_executable(bin/"fd", "--gen-completions", shells: [:zsh, :fish], base_name: "fd")
     zsh_completion.install "contrib/completion/_fd"
