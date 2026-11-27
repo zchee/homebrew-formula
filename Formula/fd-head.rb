@@ -34,7 +34,7 @@ class FdHead < Formula
 
     inreplace "Cargo.toml", 'not(target_os = "macos"), ', ""
     ENV["JEMALLOC_SYS_WITH_LG_PAGE"] = "16" if Hardware::CPU.arm?
-    system "rustup", "run", "nightly", "cargo", "install", *std_cargo_args(features: ["use-jemalloc", "completions"]), "--"
+    system "rustup", "run", "nightly", "cargo", "install", "--locked", "--root=#{prefix}", "--path=.", "--features=use-jemalloc,completions"
 
     generate_completions_from_executable(bin/"fd", "--gen-completions", shells: [:zsh, :fish], base_name: "fd")
     zsh_completion.install "contrib/completion/_fd"
