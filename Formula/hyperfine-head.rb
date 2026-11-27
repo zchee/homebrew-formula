@@ -32,7 +32,7 @@ class HyperfineHead < Formula
 
     ENV["SHELL_COMPLETIONS_DIR"] = buildpath
 
-    system "rustup", "run", "nightly", "cargo", "install", *std_cargo_args
+    system "rustup", "run", "nightly", "cargo", "install", "--verbose", "--locked", "--root=#{prefix}", "--path=."
 
     bash_completion.install "hyperfine.bash" => "hyperfine"
     fish_completion.install "hyperfine.fish"

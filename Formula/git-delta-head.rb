@@ -23,7 +23,7 @@ class GitDeltaHead < Formula
     ENV["RUSTC_WRAPPER"] = "#{Formula["sccache"].opt_bin}/sccache"
     ENV["SCCACHE_DIR"] = sccache_dir
 
-    system "rustup", "run", "nightly", "cargo", "install", "--verbose", "--all-features", *std_cargo_args
+    system "rustup", "run", "nightly", "cargo", "install", "--verbose", "--locked", "--root=#{prefix}", "--path=.", "--all-features"
     bin.install_symlink "delta" => "git-delta"
 
     zsh_completion.install "etc/completion/completion.zsh" => "_delta"
