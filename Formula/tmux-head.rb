@@ -89,10 +89,10 @@ end
 
 __END__
 diff --git a/client.c b/client.c
-index 21697277..58fc5f89 100644
+index c9a2253b..18664b9c 100644
 --- a/client.c
 +++ b/client.c
-@@ -445,10 +445,11 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
+@@ -446,10 +446,11 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
  {
  	char	**ss;
  	size_t	  sslen;
@@ -105,7 +105,7 @@ index 21697277..58fc5f89 100644
  
  	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &flags, sizeof flags);
  	proc_send(client_peer, MSG_IDENTIFY_LONGFLAGS, -1, &client_flags,
-@@ -474,6 +475,23 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
+@@ -475,6 +476,23 @@ client_send_identify(const char *ttynam, const char *termname, char **caps,
  		fatal("dup failed");
  	proc_send(client_peer, MSG_IDENTIFY_STDOUT, fd, NULL, 0);
  
@@ -130,22 +130,22 @@ index 21697277..58fc5f89 100644
  	proc_send(client_peer, MSG_IDENTIFY_CLIENTPID, -1, &pid, sizeof pid);
  
 diff --git a/compat.h b/compat.h
-index 2a81845f..c4b8b91d 100644
+index 7f67cb99..43f6a5d4 100644
 --- a/compat.h
 +++ b/compat.h
 @@ -458,6 +458,7 @@ int		 systemd_move_to_new_cgroup(char **);
- int		 utf8proc_wcwidth(wchar_t);
- int		 utf8proc_mbtowc(wchar_t *, const char *, size_t);
- int		 utf8proc_wctomb(char *, wchar_t);
-+int		 utf8proc_grapheme_breakable(const char *, size_t, wchar_t);
+ int		 utf8proc_wcwidth(int);
+ int		 utf8proc_mbtowc(int *, const char *, size_t);
+ int		 utf8proc_wctomb(char *, int);
++int		 utf8proc_grapheme_breakable(const char *, size_t, int);
  #endif
  
  #ifdef NEED_FUZZING
 diff --git a/compat/utf8proc.c b/compat/utf8proc.c
-index 147da696..1e02aa85 100644
+index b5b0caf3..c56b2951 100644
 --- a/compat/utf8proc.c
 +++ b/compat/utf8proc.c
-@@ -64,3 +64,31 @@ utf8proc_wctomb(char *s, wchar_t wc)
+@@ -66,3 +66,31 @@ utf8proc_wctomb(char *s, int wc)
  		return (-1);
  	return (utf8proc_encode_char(wc, s));
  }
@@ -156,7 +156,7 @@ index 147da696..1e02aa85 100644
 + * rules such as GB9c (Indic conjuncts) and GB11 (emoji ZWJ) apply.
 + */
 +int
-+utf8proc_grapheme_breakable(const char *buf, size_t len, wchar_t next)
++utf8proc_grapheme_breakable(const char *buf, size_t len, int next)
 +{
 +	utf8proc_int32_t	state = 0, cp, last = -1;
 +	utf8proc_ssize_t	off = 0, n;
@@ -178,10 +178,10 @@ index 147da696..1e02aa85 100644
 +	    (utf8proc_int32_t)next, &state));
 +}
 diff --git a/format.c b/format.c
-index b312e381..fd06c54b 100644
+index 7d2ed8b5..5c38d68c 100644
 --- a/format.c
 +++ b/format.c
-@@ -1655,6 +1655,26 @@ format_cb_client_last_session(struct format_tree *ft)
+@@ -1674,6 +1674,26 @@ format_cb_client_last_session(struct format_tree *ft)
  	return (NULL);
  }
  
@@ -208,7 +208,7 @@ index b312e381..fd06c54b 100644
  /* Callback for client_name. */
  static void *
  format_cb_client_name(struct format_tree *ft)
-@@ -2499,6 +2519,31 @@ format_cb_pane_id(struct format_tree *ft)
+@@ -2549,6 +2569,31 @@ format_cb_pane_id(struct format_tree *ft)
  	return (NULL);
  }
  
@@ -240,7 +240,7 @@ index b312e381..fd06c54b 100644
  /* Callback for pane_index. */
  static void *
  format_cb_pane_index(struct format_tree *ft)
-@@ -3696,6 +3741,9 @@ static const struct format_table_entry format_table[] = {
+@@ -3791,6 +3836,9 @@ static const struct format_table_entry format_table[] = {
  	{ "client_key_table", FORMAT_TABLE_STRING,
  	  format_cb_client_key_table
  	},
@@ -250,7 +250,7 @@ index b312e381..fd06c54b 100644
  	{ "client_last_session", FORMAT_TABLE_STRING,
  	  format_cb_client_last_session
  	},
-@@ -3957,6 +4005,9 @@ static const struct format_table_entry format_table[] = {
+@@ -4055,6 +4103,9 @@ static const struct format_table_entry format_table[] = {
  	{ "pane_key_mode", FORMAT_TABLE_STRING,
  	  format_cb_pane_key_mode
  	},
@@ -261,10 +261,10 @@ index b312e381..fd06c54b 100644
  	  format_cb_pane_last
  	},
 diff --git a/grid-view.c b/grid-view.c
-index fca1e245..5ab7bb54 100644
+index b9d7266d..b66d927a 100644
 --- a/grid-view.c
 +++ b/grid-view.c
-@@ -164,6 +164,51 @@ grid_view_scroll_region_down(struct grid *gd, u_int rupper, u_int rlower,
+@@ -179,6 +179,51 @@ grid_view_scroll_region_down(struct grid *gd, u_int rupper, u_int rlower,
  #endif
  }
  
@@ -316,7 +316,7 @@ index fca1e245..5ab7bb54 100644
  /* Insert lines. */
  void
  grid_view_insert_lines(struct grid *gd, u_int py, u_int ny, u_int bg)
-@@ -274,6 +319,112 @@ grid_view_insert_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
+@@ -289,6 +334,112 @@ grid_view_insert_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
  	grid_clear(gd, px, py, nx, 1, bg);
  }
  
@@ -429,7 +429,7 @@ index fca1e245..5ab7bb54 100644
  /* Delete characters. */
  void
  grid_view_delete_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
-@@ -289,6 +440,38 @@ grid_view_delete_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
+@@ -304,6 +455,38 @@ grid_view_delete_cells(struct grid *gd, u_int px, u_int py, u_int nx, u_int bg)
  	grid_clear(gd, sx - nx, py, nx, 1, bg);
  }
  
@@ -469,10 +469,10 @@ index fca1e245..5ab7bb54 100644
  char *
  grid_view_string_cells(struct grid *gd, u_int px, u_int py, u_int nx)
 diff --git a/input.c b/input.c
-index c9c192dd..32675039 100644
+index b05dfb1d..322e9ff2 100644
 --- a/input.c
 +++ b/input.c
-@@ -1322,7 +1322,7 @@ input_c0_dispatch(struct input_ctx *ictx)
+@@ -1377,7 +1377,7 @@ input_c0_dispatch(struct input_ctx *ictx)
  	struct window_pane	*wp = ictx->wp;
  	struct screen		*s = sctx->s;
  	struct grid_cell	 gc, first_gc;
@@ -481,7 +481,7 @@ index c9c192dd..32675039 100644
  	u_int			 width;
  	int			 has_content = 0;
  
-@@ -1343,9 +1343,16 @@ input_c0_dispatch(struct input_ctx *ictx)
+@@ -1398,9 +1398,16 @@ input_c0_dispatch(struct input_ctx *ictx)
  		screen_write_backspace(sctx);
  		break;
  	case '\011':	/* HT */
@@ -500,7 +500,7 @@ index c9c192dd..32675039 100644
  			break;
  
  		/* Find the next tab point, or use the last column if none. */
-@@ -1362,7 +1369,7 @@ input_c0_dispatch(struct input_ctx *ictx)
+@@ -1417,7 +1424,7 @@ input_c0_dispatch(struct input_ctx *ictx)
  			cx++;
  			if (bit_test(s->tabs, cx))
  				break;
@@ -509,16 +509,16 @@ index c9c192dd..32675039 100644
  
  		width = cx - s->cx;
  		if (has_content || width > sizeof gc.data.data)
-@@ -1484,7 +1491,7 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1543,7 +1550,7 @@ input_csi_execute(struct input_ctx *ictx, enum input_csi_type type)
  	struct options			*oo;
  	const char			*clip;
  	int				 i, n, m, ek, set, p;
--	u_int				 cx, bg = ictx->cell.cell.bg;
-+	u_int				 cx, cbtfloor, bg = ictx->cell.cell.bg;
+-	u_int				 cx, sx = screen_size_x(s);
++	u_int				 cx, cbtfloor, sx = screen_size_x(s);
+ 	u_int				 bg = ictx->cell.cell.bg;
  	int64_t				 v;
  
- 	if (ictx->flags & INPUT_DISCARD)
-@@ -1509,13 +1516,21 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1553,13 +1560,21 @@ input_csi_execute(struct input_ctx *ictx, enum input_csi_type type)
  		cx = s->cx;
  		if (cx > screen_size_x(s) - 1)
  			cx = screen_size_x(s) - 1;
@@ -542,7 +542,7 @@ index c9c192dd..32675039 100644
  		}
  		s->cx = cx;
  		break;
-@@ -1694,6 +1709,9 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1754,6 +1769,9 @@ input_csi_execute(struct input_ctx *ictx, enum input_csi_type type)
  		case 25:	/* DECTCEM */
  			n = (s->mode & MODE_CURSOR) ? 1 : 2;
  			break;
@@ -552,7 +552,7 @@ index c9c192dd..32675039 100644
  		case 47:
  		case 1047:
  		case 1049:	/* alternate screen */
-@@ -1723,9 +1741,15 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1783,9 +1801,15 @@ input_csi_execute(struct input_ctx *ictx, enum input_csi_type type)
  		case 2026:	/* synchronized output */
  			n = (s->mode & MODE_SYNC) ? 1 : 2;
  			break;
@@ -568,7 +568,7 @@ index c9c192dd..32675039 100644
  		default:
  			n = 0;
  			break;
-@@ -1842,7 +1866,19 @@ input_csi_dispatch(struct input_ctx *ictx)
+@@ -1903,7 +1927,19 @@ input_csi_execute(struct input_ctx *ictx, enum input_csi_type type)
  		input_csi_dispatch_rm_private(ictx);
  		break;
  	case INPUT_CSI_SCP:
@@ -589,7 +589,7 @@ index c9c192dd..32675039 100644
  		break;
  	case INPUT_CSI_SGR:
  		input_csi_dispatch_sgr(ictx);
-@@ -1940,6 +1976,7 @@ static void
+@@ -2125,6 +2161,7 @@ static void
  input_csi_dispatch_rm_private(struct input_ctx *ictx)
  {
  	struct screen_write_ctx	*sctx = &ictx->ctx;
@@ -597,7 +597,7 @@ index c9c192dd..32675039 100644
  	struct grid_cell	*gc = &ictx->cell.cell;
  	u_int			 i;
  
-@@ -1951,6 +1988,7 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
+@@ -2136,6 +2173,7 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
  			screen_write_mode_clear(sctx, MODE_KCURSOR);
  			break;
  		case 3:		/* DECCOLM */
@@ -605,7 +605,7 @@ index c9c192dd..32675039 100644
  			screen_write_cursormove(sctx, 0, 0, 1);
  			screen_write_clearscreen(sctx, gc->bg);
  			break;
-@@ -1968,6 +2006,15 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
+@@ -2153,6 +2191,15 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
  		case 25:	/* TCEM */
  			screen_write_mode_clear(sctx, MODE_CURSOR);
  			break;
@@ -621,7 +621,7 @@ index c9c192dd..32675039 100644
  		case 1000:
  		case 1001:
  		case 1002:
-@@ -1996,6 +2043,12 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
+@@ -2181,6 +2228,12 @@ input_csi_dispatch_rm_private(struct input_ctx *ictx)
  		case 2026:
  			screen_write_end_sync(sctx);
  			break;
@@ -634,7 +634,7 @@ index c9c192dd..32675039 100644
  		case 2031:
  			screen_write_mode_clear(sctx, MODE_THEME_UPDATES);
  			if (ictx->wp != NULL)
-@@ -2037,6 +2090,7 @@ static void
+@@ -2222,6 +2275,7 @@ static void
  input_csi_dispatch_sm_private(struct input_ctx *ictx)
  {
  	struct screen_write_ctx	*sctx = &ictx->ctx;
@@ -642,7 +642,7 @@ index c9c192dd..32675039 100644
  	struct window_pane	*wp = ictx->wp;
  	struct grid_cell	*gc = &ictx->cell.cell;
  	u_int			 i;
-@@ -2049,6 +2103,7 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
+@@ -2234,6 +2288,7 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
  			screen_write_mode_set(sctx, MODE_KCURSOR);
  			break;
  		case 3:		/* DECCOLM */
@@ -650,7 +650,7 @@ index c9c192dd..32675039 100644
  			screen_write_cursormove(sctx, 0, 0, 1);
  			screen_write_clearscreen(sctx, ictx->cell.cell.bg);
  			break;
-@@ -2066,6 +2121,9 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
+@@ -2251,6 +2306,9 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
  		case 25:	/* TCEM */
  			screen_write_mode_set(sctx, MODE_CURSOR);
  			break;
@@ -660,7 +660,7 @@ index c9c192dd..32675039 100644
  		case 1000:
  			screen_write_mode_clear(sctx, ALL_MOUSE_MODES);
  			screen_write_mode_set(sctx, MODE_MOUSE_STANDARD);
-@@ -2107,6 +2165,14 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
+@@ -2292,6 +2350,14 @@ input_csi_dispatch_sm_private(struct input_ctx *ictx)
  		case 2026:
  			screen_write_start_sync(wp);
  			break;
@@ -676,10 +676,10 @@ index c9c192dd..32675039 100644
  			log_debug("%s: unknown '%c'", __func__, ictx->ch);
  			break;
 diff --git a/options-table.c b/options-table.c
-index 4faf6389..684f7435 100644
+index 20e26bf8..fa579061 100644
 --- a/options-table.c
 +++ b/options-table.c
-@@ -440,6 +440,7 @@ const struct options_table_entry options_table[] = {
+@@ -455,6 +455,7 @@ const struct options_table_entry options_table[] = {
  	{ .name = "escape-time",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SERVER,
@@ -687,7 +687,7 @@ index 4faf6389..684f7435 100644
  	  .minimum = 0,
  	  .maximum = INT_MAX,
  	  .default_num = 10,
-@@ -537,6 +538,26 @@ const struct options_table_entry options_table[] = {
+@@ -552,6 +553,26 @@ const struct options_table_entry options_table[] = {
  	},
  #endif
  
@@ -714,7 +714,7 @@ index 4faf6389..684f7435 100644
  	{ .name = "input-buffer-size",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SERVER,
-@@ -594,6 +615,7 @@ const struct options_table_entry options_table[] = {
+@@ -609,6 +630,7 @@ const struct options_table_entry options_table[] = {
  	{ .name = "prefix-timeout",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SERVER,
@@ -722,7 +722,7 @@ index 4faf6389..684f7435 100644
  	  .minimum = 0,
  	  .maximum = INT_MAX,
  	  .default_num = 0,
-@@ -851,6 +873,7 @@ const struct options_table_entry options_table[] = {
+@@ -866,6 +888,7 @@ const struct options_table_entry options_table[] = {
  	{ .name = "assume-paste-time",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SESSION,
@@ -730,7 +730,7 @@ index 4faf6389..684f7435 100644
  	  .minimum = 0,
  	  .maximum = INT_MAX,
  	  .default_num = 1,
-@@ -920,6 +943,7 @@ const struct options_table_entry options_table[] = {
+@@ -935,6 +958,7 @@ const struct options_table_entry options_table[] = {
  	{ .name = "display-time",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SESSION,
@@ -738,7 +738,7 @@ index 4faf6389..684f7435 100644
  	  .minimum = 0,
  	  .maximum = INT_MAX,
  	  .default_num = 750,
-@@ -949,6 +973,7 @@ const struct options_table_entry options_table[] = {
+@@ -964,6 +988,7 @@ const struct options_table_entry options_table[] = {
  	{ .name = "initial-repeat-time",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SESSION,
@@ -746,7 +746,7 @@ index 4faf6389..684f7435 100644
  	  .minimum = 0,
  	  .maximum = 2000000,
  	  .default_num = 0,
-@@ -969,11 +994,13 @@ const struct options_table_entry options_table[] = {
+@@ -984,11 +1009,13 @@ const struct options_table_entry options_table[] = {
  	{ .name = "lock-after-time",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SESSION,
@@ -761,7 +761,7 @@ index 4faf6389..684f7435 100644
  	},
  
  	{ .name = "lock-command",
-@@ -1062,6 +1089,7 @@ const struct options_table_entry options_table[] = {
+@@ -1077,6 +1104,7 @@ const struct options_table_entry options_table[] = {
  	{ .name = "repeat-time",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SESSION,
@@ -769,7 +769,7 @@ index 4faf6389..684f7435 100644
  	  .minimum = 0,
  	  .maximum = 2000000,
  	  .default_num = 500,
-@@ -1165,11 +1193,14 @@ const struct options_table_entry options_table[] = {
+@@ -1180,11 +1208,14 @@ const struct options_table_entry options_table[] = {
  	{ .name = "status-interval",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_SESSION,
@@ -786,7 +786,7 @@ index 4faf6389..684f7435 100644
  	},
  
  	{ .name = "status-justify",
-@@ -1495,6 +1526,7 @@ const struct options_table_entry options_table[] = {
+@@ -1510,6 +1541,7 @@ const struct options_table_entry options_table[] = {
  	{ .name = "display-panes-time",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_WINDOW,
@@ -794,7 +794,7 @@ index 4faf6389..684f7435 100644
  	  .minimum = 1,
  	  .maximum = INT_MAX,
  	  .default_num = 1000,
-@@ -1772,6 +1804,7 @@ const struct options_table_entry options_table[] = {
+@@ -1821,6 +1853,7 @@ const struct options_table_entry options_table[] = {
  	{ .name = "pane-scrollbars-timeout",
  	  .type = OPTIONS_TABLE_NUMBER,
  	  .scope = OPTIONS_TABLE_WINDOW,
@@ -803,7 +803,7 @@ index 4faf6389..684f7435 100644
  	  .maximum = INT_MAX,
  	  .default_num = 500,
 diff --git a/options.c b/options.c
-index 541ba68d..1a01fa6e 100644
+index b3f110fb..3a4d551b 100644
 --- a/options.c
 +++ b/options.c
 @@ -184,6 +184,135 @@ options_value_free(struct options_entry *o, union options_value *ov)
@@ -967,7 +967,7 @@ index 541ba68d..1a01fa6e 100644
  		break;
  	case OPTIONS_TABLE_KEY:
  		s = xstrdup(key_string_lookup_key(oe->default_num, 0));
-@@ -1314,10 +1450,18 @@ options_from_string(struct options *oo, const struct options_table_entry *oe,
+@@ -1320,10 +1456,18 @@ options_from_string(struct options *oo, const struct options_table_entry *oe,
  		free(old);
  		return (0);
  	case OPTIONS_TABLE_NUMBER:
@@ -1411,11 +1411,11 @@ index 00000000..43b86e0b
 +
 +exit $exit_status
 diff --git a/screen-write.c b/screen-write.c
-index 2ec40fa1..3f52c569 100644
+index d92a0b73..70b01160 100644
 --- a/screen-write.c
 +++ b/screen-write.c
-@@ -61,6 +61,27 @@ struct screen_write_cline {
- TAILQ_HEAD(, screen_write_citem)  screen_write_citem_freelist =
+@@ -66,6 +66,27 @@ struct screen_write_cline {
+ struct screen_write_citems screen_write_citem_freelist =
      TAILQ_HEAD_INITIALIZER(screen_write_citem_freelist);
  
 +/*
@@ -1442,7 +1442,7 @@ index 2ec40fa1..3f52c569 100644
  static struct screen_write_citem *
  screen_write_get_citem(void)
  {
-@@ -303,6 +324,8 @@ screen_write_initctx(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
+@@ -319,6 +340,8 @@ screen_write_initctx(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
  	ttyctx->ocy = s->cy;
  	ttyctx->orlower = s->rlower;
  	ttyctx->orupper = s->rupper;
@@ -1451,15 +1451,15 @@ index 2ec40fa1..3f52c569 100644
  
  	if (check_obscured && screen_write_pane_is_obscured(ctx))
  		ttyctx->flags |= TTY_CTX_PANE_OBSCURED;
-@@ -457,6 +480,7 @@ screen_write_reset(struct screen_write_ctx *ctx)
- 
+@@ -546,6 +569,7 @@ screen_write_reset(struct screen_write_ctx *ctx)
+ 	screen_write_flush(ctx);
  	screen_reset_tabs(s);
  	screen_write_scrollregion(ctx, 0, screen_size_y(s) - 1);
 +	screen_write_setmargins(ctx, 0, screen_size_x(s) - 1);
  
  	s->mode = MODE_CURSOR|MODE_WRAP;
  
-@@ -1175,13 +1199,21 @@ void
+@@ -1298,13 +1322,21 @@ void
  screen_write_cursorright(struct screen_write_ctx *ctx, u_int nx)
  {
  	struct screen	*s = ctx->s;
@@ -1484,7 +1484,7 @@ index 2ec40fa1..3f52c569 100644
  	if (nx == 0)
  		return;
  
-@@ -1195,13 +1227,21 @@ void
+@@ -1318,13 +1350,21 @@ void
  screen_write_cursorleft(struct screen_write_ctx *ctx, u_int nx)
  {
  	struct screen	*s = ctx->s;
@@ -1509,7 +1509,7 @@ index 2ec40fa1..3f52c569 100644
  	if (nx == 0)
  		return;
  
-@@ -1224,8 +1264,10 @@ screen_write_backspace(struct screen_write_ctx *ctx)
+@@ -1347,8 +1387,10 @@ screen_write_backspace(struct screen_write_ctx *ctx)
  		gl = grid_get_line(s->grid, s->grid->hsize + cy - 1);
  		if (gl->flags & GRID_LINE_WRAPPED) {
  			cy--;
@@ -1521,7 +1521,7 @@ index 2ec40fa1..3f52c569 100644
  	} else
  		cx--;
  
-@@ -1260,10 +1302,23 @@ screen_write_redraw_line(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx,
+@@ -1383,10 +1425,23 @@ screen_write_redraw_cells(struct screen_write_ctx *ctx,
  	struct screen		*s = ctx->s;
  	struct grid_cell	 gc, ngc;
  	u_int			 sx = screen_size_x(s), cx, i;
@@ -1543,10 +1543,10 @@ index 2ec40fa1..3f52c569 100644
 +	xoff = wp->xoff;
 +	yoff = wp->yoff;
 +
- 	r = window_visible_ranges(wp, xoff, yoff + yy, sx, NULL);
+ 	r = window_visible_ranges(wp, xoff + px, yoff + yy, nx, NULL);
  	for (i = 0; i < r->used; i++) {
  		ri = &r->ranges[i];
-@@ -1462,6 +1517,17 @@ screen_write_redraw_pane(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx)
+@@ -1477,6 +1532,17 @@ screen_write_redraw_pane(struct screen_write_ctx *ctx, struct tty_ctx *ttyctx)
  	struct screen	*s = ctx->s;
  	u_int		 yy;
  
@@ -1564,7 +1564,7 @@ index 2ec40fa1..3f52c569 100644
  	for (yy = 0; yy < screen_size_y(s); yy++)
  		screen_write_redraw_line(ctx, ttyctx, yy);
  }
-@@ -1492,6 +1558,9 @@ screen_write_alignmenttest(struct screen_write_ctx *ctx)
+@@ -1507,6 +1573,9 @@ screen_write_alignmenttest(struct screen_write_ctx *ctx)
  	s->rupper = 0;
  	s->rlower = screen_size_y(s) - 1;
  
@@ -1574,7 +1574,7 @@ index 2ec40fa1..3f52c569 100644
  	screen_write_collect_clear(ctx, 0, screen_size_y(s) - 1);
  
  	screen_write_initctx(ctx, &ttyctx, 1, 1);
-@@ -1570,6 +1639,26 @@ screen_write_insertcharacter(struct screen_write_ctx *ctx, u_int nx, u_int bg)
+@@ -1594,6 +1663,26 @@ screen_write_insertcharacter(struct screen_write_ctx *ctx, u_int nx, u_int bg)
  	image_redraw_area(ctx, 0, s->cy, screen_size_x(s), 1);
  #endif
  
@@ -1601,7 +1601,7 @@ index 2ec40fa1..3f52c569 100644
  	screen_write_clear_padding(ctx, s->cx);
  	screen_write_clear_padding(ctx, screen_size_x(s) - nx);
  	grid_view_insert_cells(s->grid, s->cx, s->cy, nx, bg);
-@@ -1612,6 +1701,27 @@ screen_write_deletecharacter(struct screen_write_ctx *ctx, u_int nx, u_int bg)
+@@ -1636,6 +1725,27 @@ screen_write_deletecharacter(struct screen_write_ctx *ctx, u_int nx, u_int bg)
  	image_redraw_area(ctx, 0, s->cy, screen_size_x(s), 1);
  #endif
  
@@ -1629,7 +1629,7 @@ index 2ec40fa1..3f52c569 100644
  	screen_write_clear_padding(ctx, s->cx);
  	screen_write_clear_padding(ctx, s->cx + nx);
  	grid_view_delete_cells(s->grid, s->cx, s->cy, nx, bg);
-@@ -1698,6 +1808,26 @@ screen_write_insertline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
+@@ -1722,6 +1832,26 @@ screen_write_insertline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
  	    s->rlower + 1 - s->cy);
  #endif
  
@@ -1655,8 +1655,8 @@ index 2ec40fa1..3f52c569 100644
 +
  	grid_view_insert_lines_region(gd, s->rlower, s->cy, ny, bg);
  
- 	screen_write_collect_flush(ctx, 0, __func__);
-@@ -1741,6 +1871,25 @@ screen_write_deleteline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
+ 	if (screen_write_collect_scroll_lines(ctx, SCREEN_SCROLL_IL, ny, bg))
+@@ -1767,6 +1897,25 @@ screen_write_deleteline(struct screen_write_ctx *ctx, u_int ny, u_int bg)
  	image_redraw_area(ctx, 0, s->cy, screen_size_x(s), ry);
  #endif
  
@@ -1681,8 +1681,8 @@ index 2ec40fa1..3f52c569 100644
 +
  	grid_view_delete_lines_region(gd, s->rlower, s->cy, ny, bg);
  
- 	screen_write_collect_flush(ctx, 0, __func__);
-@@ -1880,6 +2029,19 @@ screen_write_cursormove(struct screen_write_ctx *ctx, int px, int py,
+ 	if (screen_write_collect_scroll_lines(ctx, SCREEN_SCROLL_DL, ny, bg))
+@@ -1915,6 +2064,19 @@ screen_write_cursormove(struct screen_write_ctx *ctx, int px, int py,
  			py += s->rupper;
  	}
  
@@ -1702,7 +1702,7 @@ index 2ec40fa1..3f52c569 100644
  	if (px != -1 && (u_int)px > screen_size_x(s) - 1)
  		px = screen_size_x(s) - 1;
  	if (py != -1 && (u_int)py > screen_size_y(s) - 1)
-@@ -1907,6 +2069,23 @@ screen_write_reverseindex(struct screen_write_ctx *ctx, u_int bg)
+@@ -1942,6 +2104,23 @@ screen_write_reverseindex(struct screen_write_ctx *ctx, u_int bg)
  	image_redraw_scroll(ctx);
  #endif
  
@@ -1726,7 +1726,7 @@ index 2ec40fa1..3f52c569 100644
  	grid_view_scroll_region_down(s->grid, s->rupper, s->rlower, bg);
  	screen_write_collect_flush(ctx, 0, __func__);
  
-@@ -1947,6 +2126,37 @@ screen_write_scrollregion(struct screen_write_ctx *ctx, u_int rupper,
+@@ -1982,6 +2161,37 @@ screen_write_scrollregion(struct screen_write_ctx *ctx, u_int rupper,
  	s->rlower = rlower;
  }
  
@@ -1764,7 +1764,7 @@ index 2ec40fa1..3f52c569 100644
  /* Line feed. */
  void
  screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
-@@ -1954,6 +2164,7 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
+@@ -1989,6 +2199,7 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
  	struct screen		*s = ctx->s;
  	struct grid		*gd = s->grid;
  	struct grid_line	*gl;
@@ -1772,7 +1772,7 @@ index 2ec40fa1..3f52c569 100644
  	u_int			 rupper = s->rupper, rlower = s->rlower;
  
  	gl = grid_get_line(gd, gd->hsize + s->cy);
-@@ -1978,6 +2189,25 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
+@@ -2023,6 +2234,25 @@ screen_write_linefeed(struct screen_write_ctx *ctx, int wrapped, u_int bg)
  	image_redraw_scroll(ctx);
  #endif
  
@@ -1796,9 +1796,9 @@ index 2ec40fa1..3f52c569 100644
 +	}
 +
  	grid_view_scroll_region_up(gd, s->rupper, s->rlower, bg);
- 	screen_write_collect_scroll(ctx, bg);
- 	ctx->scrolled++;
-@@ -1989,6 +2219,7 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
+ 	screen_write_collect_scroll_up(ctx, bg);
+ }
+@@ -2033,6 +2263,7 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
  {
  	struct screen	*s = ctx->s;
  	struct grid	*gd = s->grid;
@@ -1806,7 +1806,7 @@ index 2ec40fa1..3f52c569 100644
  	u_int		 i;
  
  	if (lines == 0)
-@@ -2005,6 +2236,25 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
+@@ -2047,6 +2278,25 @@ screen_write_scrollup(struct screen_write_ctx *ctx, u_int lines, u_int bg)
  	image_redraw_scroll(ctx);
  #endif
  
@@ -1831,8 +1831,8 @@ index 2ec40fa1..3f52c569 100644
 +
  	for (i = 0; i < lines; i++) {
  		grid_view_scroll_region_up(gd, s->rupper, s->rlower, bg);
- 		screen_write_collect_scroll(ctx, bg);
-@@ -2033,6 +2283,21 @@ screen_write_scrolldown(struct screen_write_ctx *ctx, u_int lines, u_int bg)
+ 		screen_write_collect_scroll_up(ctx, bg);
+@@ -2074,6 +2324,21 @@ screen_write_scrolldown(struct screen_write_ctx *ctx, u_int lines, u_int bg)
  	image_redraw_scroll(ctx);
  #endif
  
@@ -1854,7 +1854,7 @@ index 2ec40fa1..3f52c569 100644
  	for (i = 0; i < lines; i++)
  		grid_view_scroll_region_down(gd, s->rupper, s->rlower, bg);
  
-@@ -2054,7 +2319,17 @@ screen_write_scrolldown(struct screen_write_ctx *ctx, u_int lines, u_int bg)
+@@ -2095,7 +2360,17 @@ screen_write_scrolldown(struct screen_write_ctx *ctx, u_int lines, u_int bg)
  void
  screen_write_carriagereturn(struct screen_write_ctx *ctx)
  {
@@ -1873,7 +1873,15 @@ index 2ec40fa1..3f52c569 100644
  }
  
  /* Clear to end of screen from cursor. */
-@@ -2797,6 +3072,8 @@ screen_write_collect_add(struct screen_write_ctx *ctx,
+@@ -2907,6 +3182,7 @@ screen_write_collect_multiple(struct screen_write_ctx *ctx,
+ 	if ((gc->flags & GRID_FLAG_TAB) ||
+ 	    (gc->attr & GRID_ATTR_CHARSET) ||
+ 	    (s->mode & MODE_INSERT) ||
++	    (s->mode & MODE_LEFT_RIGHT_MARGIN) ||
+ 	    s->sel != NULL ||
+ 	    s->cx >= sx ||
+ 	    ci->used >= sx - s->cx)
+@@ -2966,6 +3242,8 @@ screen_write_collect_add(struct screen_write_ctx *ctx,
  		collect = 0;
  	else if (s->mode & MODE_INSERT)
  		collect = 0;
@@ -1882,15 +1890,15 @@ index 2ec40fa1..3f52c569 100644
  	else if (s->sel != NULL)
  		collect = 0;
  	if (!collect) {
-@@ -2840,6 +3117,7 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
+@@ -3071,6 +3349,7 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
  	u_int			 sx = screen_size_x(s), sy = screen_size_y(s);
- 	u_int			 width = ud->width, xx, not_wrap, i, n, vis;
+ 	u_int			 width = ud->width, cx, xx, not_wrap, i, n, vis;
  	u_int			 ins_width = width;
 +	u_int			 mlx, rx;
- 	int			 selected, skip = 1, redraw = 0;
+ 	int			 selected, skip = 1, redraw = 0, wrapped = 0;
  	int			 yoff = 0, xoff = 0;
  	struct visible_ranges	*r;
-@@ -2849,6 +3127,15 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
+@@ -3080,6 +3359,15 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
  	if (width > sx)
  		return;
  
@@ -1906,7 +1914,7 @@ index 2ec40fa1..3f52c569 100644
  	/* Flush any existing scrolling. */
  	screen_write_collect_flush(ctx, 1, __func__);
  
-@@ -2863,11 +3150,18 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
+@@ -3094,11 +3382,18 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
  	if (s->cx <= sx - width)
  		ins_width -= old_width;
  
@@ -1926,9 +1934,9 @@ index 2ec40fa1..3f52c569 100644
 -		screen_write_set_cursor(ctx, 0, -1);
 +		screen_write_set_cursor(ctx, mlx, -1);
  		screen_write_collect_flush(ctx, 0, __func__);
+ 		wrapped = 1;
  	}
- 
-@@ -2969,10 +3263,13 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
+@@ -3177,10 +3472,13 @@ screen_write_cell1(struct screen_write_ctx *ctx, const struct grid_cell *gc,
  	 * replace it.
  	 */
  	not_wrap = !(s->mode & MODE_WRAP);
@@ -1942,9 +1950,9 @@ index 2ec40fa1..3f52c569 100644
 -		screen_write_set_cursor(ctx, sx - not_wrap, -1);
 +		screen_write_set_cursor(ctx, rx - not_wrap, -1);
  
- 	/* Create space for character in insert mode. */
- 	if ((s->mode & MODE_INSERT) && ins_width != 0) {
-@@ -3074,7 +3371,8 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
+ 	/* If not writing, done now. */
+ 	if (skip)
+@@ -3297,7 +3595,8 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
  		zero_width = 1;
  	else if (utf8_is_vs(ud)) {
  		zero_width = 1;
@@ -1954,7 +1962,7 @@ index 2ec40fa1..3f52c569 100644
  			force_wide = 1;
  	} else if (ud->width == 0)
  		zero_width = 1;
-@@ -3111,15 +3409,20 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
+@@ -3334,15 +3633,20 @@ screen_write_combine(struct screen_write_ctx *ctx, const struct grid_cell *gc)
  		case HANGULJAMO_STATE_NOT_HANGULJAMO:
  			if (utf8_should_combine(ud, &last.data))
  				force_wide = 1;
@@ -1978,10 +1986,10 @@ index 2ec40fa1..3f52c569 100644
  	/* Combining; flush any pending output. */
  	screen_write_collect_flush(ctx, 0, __func__);
 diff --git a/screen.c b/screen.c
-index 3e3dcbee..5c706c51 100644
+index 55fa27e5..bf138de8 100644
 --- a/screen.c
 +++ b/screen.c
-@@ -109,6 +109,9 @@ screen_reinit(struct screen *s)
+@@ -110,6 +110,9 @@ screen_reinit(struct screen *s)
  	s->rupper = 0;
  	s->rlower = screen_size_y(s) - 1;
  
@@ -1991,7 +1999,7 @@ index 3e3dcbee..5c706c51 100644
  	s->mode = MODE_CURSOR|MODE_WRAP|(s->mode & MODE_CRLF);
  
  	if (options_get_number(global_options, "extended-keys") == 2)
-@@ -351,6 +354,10 @@ screen_resize_cursor(struct screen *s, u_int sx, u_int sy, int reflow,
+@@ -378,6 +381,10 @@ screen_resize_cursor(struct screen *s, u_int sx, u_int sy, int reflow,
  	if (sy != screen_size_y(s))
  		screen_resize_y(s, sy, eat_empty, &cy);
  
@@ -2002,7 +2010,7 @@ index 3e3dcbee..5c706c51 100644
  	if (reflow)
  		screen_reflow(s, sx, &cx, &cy, cursor);
  
-@@ -803,6 +810,12 @@ screen_mode_to_string(int mode)
+@@ -840,6 +847,12 @@ screen_mode_to_string(int mode)
  		strlcat(tmp, "THEME_UPDATES,", sizeof tmp);
  	if (mode & MODE_SYNC)
  		strlcat(tmp, "SYNC,", sizeof tmp);
@@ -2016,7 +2024,7 @@ index 3e3dcbee..5c706c51 100644
  		tmp[strlen(tmp) - 1] = '\0';
  	return (tmp);
 diff --git a/server-client.c b/server-client.c
-index e65c59bf..d9d620fb 100644
+index 1d034ec8..d1840822 100644
 --- a/server-client.c
 +++ b/server-client.c
 @@ -18,7 +18,10 @@
@@ -2030,7 +2038,7 @@ index e65c59bf..d9d620fb 100644
  
  #include <errno.h>
  #include <fcntl.h>
-@@ -175,6 +178,7 @@ server_client_create(int fd)
+@@ -182,6 +185,7 @@ server_client_create(int fd)
  
  	c->fd = -1;
  	c->out_fd = -1;
@@ -2038,7 +2046,7 @@ index e65c59bf..d9d620fb 100644
  
  	c->queue = cmdq_new();
  	RB_INIT(&c->files);
-@@ -443,6 +447,11 @@ server_client_lost(struct client *c)
+@@ -490,6 +494,11 @@ server_client_lost(struct client *c)
  	proc_remove_peer(c->peer);
  	c->peer = NULL;
  
@@ -2050,7 +2058,7 @@ index e65c59bf..d9d620fb 100644
  	if (c->out_fd != -1)
  		close(c->out_fd);
  	if (c->fd != -1) {
-@@ -2077,10 +2086,7 @@ out:
+@@ -2194,10 +2203,7 @@ out:
  	 * accept any more data.
  	 */
  	log_debug("%s: pane %%%u is %s", __func__, wp->id, off ? "off" : "on");
@@ -2062,7 +2070,7 @@ index e65c59bf..d9d620fb 100644
  }
  
  /* Move cursor for pane prompt. */
-@@ -2667,6 +2673,7 @@ server_client_dispatch(struct imsg *imsg, void *arg)
+@@ -2819,6 +2825,7 @@ server_client_dispatch(struct imsg *imsg, void *arg)
  	case MSG_IDENTIFY_LONGFLAGS:
  	case MSG_IDENTIFY_STDIN:
  	case MSG_IDENTIFY_STDOUT:
@@ -2070,7 +2078,7 @@ index e65c59bf..d9d620fb 100644
  	case MSG_IDENTIFY_TERM:
  	case MSG_IDENTIFY_TERMINFO:
  	case MSG_IDENTIFY_TTYNAME:
-@@ -2869,6 +2876,127 @@ error:
+@@ -3018,6 +3025,127 @@ error:
  }
  
  /* Handle identify message. */
@@ -2198,7 +2206,7 @@ index e65c59bf..d9d620fb 100644
  static int
  server_client_dispatch_identify(struct client *c, struct imsg *imsg)
  {
-@@ -2951,6 +3079,12 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
+@@ -3100,6 +3228,12 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
  		c->out_fd = imsg_get_fd(imsg);
  		log_debug("client %p IDENTIFY_STDOUT %d", c, c->out_fd);
  		break;
@@ -2211,7 +2219,7 @@ index e65c59bf..d9d620fb 100644
  	case MSG_IDENTIFY_ENVIRON:
  		if (datalen == 0 || data[datalen - 1] != '\0')
  			return (-1);
-@@ -3003,6 +3137,14 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
+@@ -3152,6 +3286,14 @@ server_client_dispatch_identify(struct client *c, struct imsg *imsg)
  			close(c->out_fd);
  		c->out_fd = -1;
  	}
@@ -2227,7 +2235,7 @@ index e65c59bf..d9d620fb 100644
  		events_fire_client("client-created", c);
  
 diff --git a/server.c b/server.c
-index 540bfada..b0857c95 100644
+index 4da3e17f..3d941813 100644
 --- a/server.c
 +++ b/server.c
 @@ -177,10 +177,11 @@ int
@@ -2274,7 +2282,7 @@ index 540bfada..b0857c95 100644
  		fatalx("event_reinit failed");
  	server_proc = proc_start("server");
 diff --git a/session.c b/session.c
-index 02d20e60..00d1beda 100644
+index 8a2af80f..e6216eef 100644
 --- a/session.c
 +++ b/session.c
 @@ -249,6 +249,7 @@ void
@@ -2300,7 +2308,7 @@ index 02d20e60..00d1beda 100644
  	}
  }
 diff --git a/spawn.c b/spawn.c
-index 2219c0fb..fbaa25e0 100644
+index e4b71c5c..d4d86153 100644
 --- a/spawn.c
 +++ b/spawn.c
 @@ -17,9 +17,11 @@
@@ -2326,7 +2334,7 @@ index 2219c0fb..fbaa25e0 100644
  	u_int			  idx;
  	struct termios		  now;
  	u_int			  hlimit;
-@@ -480,8 +483,32 @@ spawn_pane(struct spawn_context *sc, char **cause)
+@@ -481,8 +484,32 @@ spawn_pane(struct spawn_context *sc, char **cause)
  	else if (chdir("/") == 0)
  		actual_cwd = "/";
  
@@ -2360,7 +2368,7 @@ index 2219c0fb..fbaa25e0 100644
  	if (new_wp->pid == -1) {
  		xasprintf(cause, "fork failed: %s", strerror(errno));
  		if (actual_cwd != NULL &&
-@@ -489,6 +516,10 @@ spawn_pane(struct spawn_context *sc, char **cause)
+@@ -490,6 +517,10 @@ spawn_pane(struct spawn_context *sc, char **cause)
  		    (home == NULL || chdir(home) != 0))
  			chdir("/");
  		new_wp->fd = -1;
@@ -2371,7 +2379,7 @@ index 2219c0fb..fbaa25e0 100644
  		if (~sc->flags & SPAWN_RESPAWN) {
  			server_client_remove_pane(new_wp);
  			layout_close_pane(new_wp);
-@@ -504,6 +535,12 @@ spawn_pane(struct spawn_context *sc, char **cause)
+@@ -505,6 +536,12 @@ spawn_pane(struct spawn_context *sc, char **cause)
  	 * directory back.
  	 */
  	if (new_wp->pid != 0) {
@@ -2384,7 +2392,7 @@ index 2219c0fb..fbaa25e0 100644
  		if (actual_cwd != NULL &&
  		    chdir(path) != 0 &&
  		    (home == NULL || chdir(home) != 0))
-@@ -547,8 +584,10 @@ spawn_pane(struct spawn_context *sc, char **cause)
+@@ -548,8 +585,10 @@ spawn_pane(struct spawn_context *sc, char **cause)
  		_exit(1);
  
  	/* Clean up file descriptors and signals and update the environment. */
@@ -2397,7 +2405,7 @@ index 2219c0fb..fbaa25e0 100644
  	log_close();
  	environ_push(child);
 diff --git a/status.c b/status.c
-index 7e3eb32d..c31c20b5 100644
+index ca042501..17f65511 100644
 --- a/status.c
 +++ b/status.c
 @@ -40,6 +40,7 @@ status_timer_callback(__unused int fd, __unused short events, void *arg)
@@ -2445,10 +2453,10 @@ index 396f10bc..a54f7d3a 100644
  	MSG_DETACH,
  	MSG_DETACHKILL,
 diff --git a/tmux.1 b/tmux.1
-index 5d468831..a86181ca 100644
+index 1d4755d9..ef0399a2 100644
 --- a/tmux.1
 +++ b/tmux.1
-@@ -4705,6 +4705,31 @@ options, the
+@@ -4736,6 +4736,31 @@ options, the
  .Sx STYLES
  section.
  .Pp
@@ -2481,10 +2489,10 @@ index 5d468831..a86181ca 100644
  .Nm
  server has a set of global server options which do not apply to any particular
 diff --git a/tmux.h b/tmux.h
-index 774e2974..08a0081f 100644
+index 3a7cf686..b9f967e1 100644
 --- a/tmux.h
 +++ b/tmux.h
-@@ -713,6 +713,9 @@ enum tty_code_code {
+@@ -761,6 +761,9 @@ enum tty_code_code {
  #define MODE_KEYS_EXTENDED_2 0x40000
  #define MODE_THEME_UPDATES 0x80000
  #define MODE_SYNC 0x100000
@@ -2494,7 +2502,7 @@ index 774e2974..08a0081f 100644
  
  #define ALL_MODES 0xffffff
  #define ALL_MOUSE_MODES (MODE_MOUSE_STANDARD|MODE_MOUSE_BUTTON|MODE_MOUSE_ALL)
-@@ -1092,6 +1095,9 @@ struct screen {
+@@ -1161,6 +1164,9 @@ struct screen {
  	u_int				 rupper;  /* scroll region top */
  	u_int				 rlower;  /* scroll region bottom */
  
@@ -2504,7 +2512,7 @@ index 774e2974..08a0081f 100644
  	int				 mode;
  	int				 default_mode;
  
-@@ -1399,6 +1405,13 @@ struct window_pane {
+@@ -1480,6 +1486,13 @@ struct window_pane {
  	struct style_line_entry border_status_line;
  
  	int		 pipe_fd;
@@ -2518,7 +2526,7 @@ index 774e2974..08a0081f 100644
  	pid_t		 pipe_pid;
  	struct bufferevent *pipe_event;
  	struct window_pane_offset pipe_offset;
-@@ -1813,6 +1826,8 @@ struct tty {
+@@ -1924,6 +1937,8 @@ struct tty {
  	struct event	 event_in;
  	struct evbuffer	*in;
  	struct event	 event_out;
@@ -2527,7 +2535,7 @@ index 774e2974..08a0081f 100644
  	struct evbuffer	*out;
  	struct event	 timer;
  	size_t		 discarded;
-@@ -1922,6 +1937,8 @@ struct tty_ctx {
+@@ -2043,6 +2058,8 @@ struct tty_ctx {
  
  	u_int			 orupper;
  	u_int			 orlower;
@@ -2536,7 +2544,7 @@ index 774e2974..08a0081f 100644
  
  	/* Target region (usually pane) offset and size. */
  	int			 xoff;
-@@ -2247,6 +2264,10 @@ struct client {
+@@ -2376,6 +2393,10 @@ struct client {
  	pid_t			 pid;
  	int			 fd;
  	int			 out_fd;
@@ -2547,7 +2555,7 @@ index 774e2974..08a0081f 100644
  	struct event		 event;
  	int			 retval;
  
-@@ -2493,6 +2514,7 @@ enum options_table_type {
+@@ -2623,6 +2644,7 @@ enum options_table_type {
  #define OPTIONS_TABLE_IS_HOOK 0x2
  #define OPTIONS_TABLE_IS_STYLE 0x4
  #define OPTIONS_TABLE_IS_COLOUR 0x8
@@ -2555,7 +2563,7 @@ index 774e2974..08a0081f 100644
  
  struct options_table_entry {
  	const char		 *name;
-@@ -2845,6 +2867,8 @@ struct options_entry *options_empty(struct options *,
+@@ -2975,6 +2997,8 @@ struct options_entry *options_empty(struct options *,
  struct options_entry *options_default(struct options *,
  		     const struct options_table_entry *);
  char		*options_default_to_string(const struct options_table_entry *);
@@ -2564,16 +2572,16 @@ index 774e2974..08a0081f 100644
  const char	*options_name(struct options_entry *);
  struct options	*options_owner(struct options_entry *);
  void		*options_get_monitor_data(struct options_entry *);
-@@ -3354,6 +3378,8 @@ int	 server_client_open(struct client *, char **);
- void	 server_client_unref(struct client *);
- void	 server_client_set_session(struct client *, struct session *);
+@@ -3494,6 +3518,8 @@ void	 server_client_set_session(struct client *, struct session *);
+ void	 server_client_set_program_status(struct client *);
+ void	 server_client_program_status_changed(struct window_pane *);
  void	 server_client_lost(struct client *);
 +void	 server_client_arm_kittyoob(struct client *);
 +void	 server_client_kittyoob_purge(int);
  void	 server_client_suspend(struct client *);
  void	 server_client_detach(struct client *, enum msgtype);
  void	 server_client_exec(struct client *, const char *);
-@@ -3588,6 +3614,8 @@ void	 grid_view_clear_history(struct grid *, u_int);
+@@ -3731,6 +3757,8 @@ void	 grid_view_clear_history(struct grid *, u_int);
  void	 grid_view_clear(struct grid *, u_int, u_int, u_int, u_int, u_int);
  void	 grid_view_scroll_region_up(struct grid *, u_int, u_int, u_int);
  void	 grid_view_scroll_region_down(struct grid *, u_int, u_int, u_int);
@@ -2582,7 +2590,7 @@ index 774e2974..08a0081f 100644
  void	 grid_view_insert_lines(struct grid *, u_int, u_int, u_int);
  void	 grid_view_insert_lines_region(struct grid *, u_int, u_int, u_int,
  	     u_int);
-@@ -3595,7 +3623,11 @@ void	 grid_view_delete_lines(struct grid *, u_int, u_int, u_int);
+@@ -3738,7 +3766,11 @@ void	 grid_view_delete_lines(struct grid *, u_int, u_int, u_int);
  void	 grid_view_delete_lines_region(struct grid *, u_int, u_int, u_int,
  	     u_int);
  void	 grid_view_insert_cells(struct grid *, u_int, u_int, u_int, u_int);
@@ -2594,7 +2602,7 @@ index 774e2974..08a0081f 100644
  char	*grid_view_string_cells(struct grid *, u_int, u_int, u_int);
  
  /* screen-write.c */
-@@ -3655,6 +3687,7 @@ void	 screen_write_clearstartofline(struct screen_write_ctx *, u_int);
+@@ -3800,6 +3832,7 @@ void	 screen_write_clearstartofline(struct screen_write_ctx *, u_int);
  void	 screen_write_cursormove(struct screen_write_ctx *, int, int, int);
  void	 screen_write_reverseindex(struct screen_write_ctx *, u_int);
  void	 screen_write_scrollregion(struct screen_write_ctx *, u_int, u_int);
@@ -2602,7 +2610,7 @@ index 774e2974..08a0081f 100644
  void	 screen_write_linefeed(struct screen_write_ctx *, int, u_int);
  void	 screen_write_scrollup(struct screen_write_ctx *, u_int, u_int);
  void	 screen_write_scrolldown(struct screen_write_ctx *, u_int, u_int);
-@@ -3749,6 +3782,7 @@ struct window	*window_find_by_id(u_int);
+@@ -3897,6 +3930,7 @@ struct window	*window_find_by_id(u_int);
  void		 window_update_activity(struct window *);
  struct window	*window_create(u_int, u_int, u_int, u_int);
  void		 window_pane_set_event(struct window_pane *);
@@ -2610,7 +2618,7 @@ index 774e2974..08a0081f 100644
  void		 window_pane_utmp_add(struct window_pane *);
  void		 window_pane_utmp_remove(struct window_pane *);
  void		 window_pane_wait_finish(struct window_pane *);
-@@ -3860,6 +3894,8 @@ int		 window_pane_get_bg_control_client(struct window_pane *);
+@@ -4011,6 +4045,8 @@ int		 window_pane_get_bg_control_client(struct window_pane *);
  int		 window_get_bg_client(struct window_pane *);
  enum client_theme window_pane_get_theme(struct window_pane *);
  void		 window_pane_send_theme_update(struct window_pane *);
@@ -2619,7 +2627,7 @@ index 774e2974..08a0081f 100644
  enum pane_lines	 window_pane_get_pane_lines(struct window_pane *);
  enum pane_lines	 window_get_pane_lines(struct window *);
  int		 window_get_pane_status(struct window *);
-@@ -4185,6 +4221,8 @@ int		 utf8_is_vs(const struct utf8_data *);
+@@ -4342,6 +4378,8 @@ int		 utf8_is_vs(const struct utf8_data *);
  int		 utf8_is_hangul_filler(const struct utf8_data *);
  int		 utf8_should_combine(const struct utf8_data *,
  		    const struct utf8_data *);
@@ -2629,10 +2637,10 @@ index 774e2974..08a0081f 100644
  		    const struct utf8_data *);
  
 diff --git a/tty.c b/tty.c
-index aa324b35..56a9e9fa 100644
+index ab4cf08d..8054f29d 100644
 --- a/tty.c
 +++ b/tty.c
-@@ -248,6 +248,53 @@ tty_block_maybe(struct tty *tty)
+@@ -281,6 +281,53 @@ tty_block_maybe(struct tty *tty, int expired)
  	return (1);
  }
  
@@ -2686,7 +2694,7 @@ index aa324b35..56a9e9fa 100644
  static void
  tty_write_callback(__unused int fd, __unused short events, void *data)
  {
-@@ -256,9 +303,19 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
+@@ -289,9 +336,19 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
  	size_t		 size = EVBUFFER_LENGTH(tty->out);
  	int		 nwrite;
  
@@ -2708,7 +2716,7 @@ index aa324b35..56a9e9fa 100644
  	log_debug("%s: wrote %d bytes (of %zu)", c->name, nwrite, size);
  
  	if (c->redraw > 0) {
-@@ -272,7 +329,7 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
+@@ -305,7 +362,7 @@ tty_write_callback(__unused int fd, __unused short events, void *data)
  		return;
  
  	if (EVBUFFER_LENGTH(tty->out) != 0)
@@ -2717,7 +2725,7 @@ index aa324b35..56a9e9fa 100644
  }
  
  int
-@@ -301,6 +358,9 @@ tty_open(struct tty *tty, char **cause)
+@@ -338,6 +395,9 @@ tty_open(struct tty *tty, char **cause)
  		fatal("out of memory");
  
  	event_set(&tty->event_out, c->fd, EV_WRITE, tty_write_callback, tty);
@@ -2727,7 +2735,7 @@ index aa324b35..56a9e9fa 100644
  	tty->out = evbuffer_new();
  	if (tty->out == NULL)
  		fatal("out of memory");
-@@ -488,6 +548,8 @@ tty_stop_tty(struct tty *tty)
+@@ -537,6 +597,8 @@ tty_stop_tty(struct tty *tty)
  
  	event_del(&tty->event_in);
  	event_del(&tty->event_out);
@@ -2736,7 +2744,7 @@ index aa324b35..56a9e9fa 100644
  
  	/*
  	 * Be flexible about error handling and try not kill the server just
-@@ -555,6 +617,8 @@ tty_close(struct tty *tty)
+@@ -611,6 +673,8 @@ tty_close(struct tty *tty)
  		event_del(&tty->event_in);
  		evbuffer_free(tty->out);
  		event_del(&tty->event_out);
@@ -2745,7 +2753,7 @@ index aa324b35..56a9e9fa 100644
  
  		tty_term_free(tty->term);
  		tty_keys_free(tty);
-@@ -610,14 +674,20 @@ tty_raw(struct tty *tty, const char *s)
+@@ -666,14 +730,20 @@ tty_raw(struct tty *tty, const char *s)
  
  	slen = strlen(s);
  	for (i = 0; i < 5; i++) {
@@ -2768,7 +2776,7 @@ index aa324b35..56a9e9fa 100644
  		usleep(100);
  	}
  }
-@@ -684,8 +754,8 @@ tty_add(struct tty *tty, const char *buf, size_t len)
+@@ -740,8 +810,8 @@ tty_add(struct tty *tty, const char *buf, size_t len)
  	if (tty_log_fd != -1)
  		write(tty_log_fd, buf, len);
  	if ((tty->flags & TTY_STARTED) &&
@@ -2779,7 +2787,7 @@ index aa324b35..56a9e9fa 100644
  }
  
  void
-@@ -1619,6 +1689,7 @@ void
+@@ -1703,6 +1773,7 @@ void
  tty_cmd_insertline(struct tty *tty, const struct tty_ctx *ctx)
  {
  	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
@@ -2787,7 +2795,7 @@ index aa324b35..56a9e9fa 100644
  	    !tty_full_width(tty, ctx) ||
  	    tty_fake_bce(tty, &ctx->defaults, ctx->bg) ||
  	    !tty_term_has(tty->term, TTYC_CSR) ||
-@@ -1643,6 +1714,7 @@ void
+@@ -1727,6 +1798,7 @@ void
  tty_cmd_deleteline(struct tty *tty, const struct tty_ctx *ctx)
  {
  	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
@@ -2795,7 +2803,7 @@ index aa324b35..56a9e9fa 100644
  	    !tty_full_width(tty, ctx) ||
  	    tty_fake_bce(tty, &ctx->defaults, ctx->bg) ||
  	    !tty_term_has(tty->term, TTYC_CSR) ||
-@@ -1728,6 +1800,7 @@ tty_cmd_linefeed(struct tty *tty, const struct tty_ctx *ctx)
+@@ -1816,6 +1888,7 @@ tty_cmd_linefeed(struct tty *tty, const struct tty_ctx *ctx)
  		return;
  
  	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
@@ -2803,7 +2811,7 @@ index aa324b35..56a9e9fa 100644
  	    (!tty_full_width(tty, ctx) && !tty_use_margin(tty)) ||
  	    tty_fake_bce(tty, &ctx->defaults, 8) ||
  	    !tty_term_has(tty->term, TTYC_CSR) ||
-@@ -1768,6 +1841,7 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
+@@ -1860,6 +1933,7 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
  	u_int			 i;
  
  	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
@@ -2812,10 +2820,10 @@ index aa324b35..56a9e9fa 100644
  	    tty_fake_bce(tty, &ctx->defaults, 8) ||
  	    !tty_term_has(tty->term, TTYC_CSR) ||
 diff --git a/utf8-combined.c b/utf8-combined.c
-index 78a34074..e6910b86 100644
+index d358ac45..0940a0db 100644
 --- a/utf8-combined.c
 +++ b/utf8-combined.c
-@@ -316,3 +316,32 @@ hanguljamo_check_state(const struct utf8_data *p_ud, const struct utf8_data *ud)
+@@ -383,3 +383,32 @@ hanguljamo_check_state(const struct utf8_data *p_ud, const struct utf8_data *ud)
  	}
  	return (HANGULJAMO_STATE_NOT_HANGULJAMO);
  }
@@ -2956,7 +2964,7 @@ index f482031b..af8d85a9 100644
  			    sy - (s->cy - cy), 0, "Global value: ", "%s%s%s",
  			    value, space, unit))
 diff --git a/window.c b/window.c
-index 5a9d1772..9f2f3d60 100644
+index e32aaa2b..6faef986 100644
 --- a/window.c
 +++ b/window.c
 @@ -623,6 +623,32 @@ window_pane_send_resize(struct window_pane *wp, u_int sx, u_int sy)
@@ -2992,7 +3000,7 @@ index 5a9d1772..9f2f3d60 100644
  }
  
  int
-@@ -1484,6 +1510,7 @@ window_pane_create(struct window *w, u_int sx, u_int sy, u_int hlimit)
+@@ -1505,6 +1531,7 @@ window_pane_create(struct window *w, u_int sx, u_int sy, u_int hlimit)
  	wp->sy = sy;
  
  	wp->pipe_fd = -1;
@@ -3000,7 +3008,7 @@ index 5a9d1772..9f2f3d60 100644
  
  	wp->control_bg = -1;
  	wp->control_fg = -1;
-@@ -1663,6 +1690,14 @@ window_pane_destroy(struct window_pane *wp)
+@@ -1685,6 +1712,14 @@ window_pane_destroy(struct window_pane *wp)
  		close(wp->pipe_fd);
  		wp->pipe_fd = -1;
  	}
@@ -3015,7 +3023,7 @@ index 5a9d1772..9f2f3d60 100644
  
  	if (event_initialized(&wp->resize_timer))
  		event_del(&wp->resize_timer);
-@@ -1706,6 +1741,7 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
+@@ -1730,6 +1765,7 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
  	size_t				 new_size;
  	struct client			*c;
  
@@ -3023,7 +3031,7 @@ index 5a9d1772..9f2f3d60 100644
  	if (wp->pipe_fd != -1) {
  		new_data = window_pane_get_new_data(wp, wpo, &new_size);
  		if (new_size > 0) {
-@@ -1720,7 +1756,64 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
+@@ -1744,7 +1780,64 @@ window_pane_read_callback(__unused struct bufferevent *bufev, void *data)
  			control_write_output(c, wp);
  	}
  	input_parse_pane(wp);
@@ -3089,7 +3097,7 @@ index 5a9d1772..9f2f3d60 100644
  }
  
  static void
-@@ -1748,6 +1841,23 @@ window_pane_set_event(struct window_pane *wp)
+@@ -1772,6 +1865,23 @@ window_pane_set_event(struct window_pane *wp)
  	wp->ictx = input_init(wp, &wp->palette);
  
  	bufferevent_enable(wp->event, EV_READ|EV_WRITE);
