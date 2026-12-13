@@ -14,7 +14,7 @@ class ZshHead < Formula
     depends_on "gdbm" => :build
     depends_on "groff" => :build
     depends_on "libiconv" => :build
-    depends_on "yodl" => :build
+    depends_on "zchee/formula/yodl" => :build
   end
 
   depends_on "ncurses-head" => :build

@@ -5,7 +5,7 @@ class Yodl < Formula
   sha256 "5a3d0e1b2abbba87217cfdc6cd354a00df8d782572495bbddbdfbd4f47fe0d3e"
 
   depends_on "ghostscript"
-  depends_on "icmake"
+  depends_on "zchee/formula/icmake"
   depends_on "gnu-sed"
 
   patch :DATA
