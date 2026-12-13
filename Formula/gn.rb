@@ -11,9 +11,15 @@ class Gn < Formula
   def install
     ENV["CXX"] = "#{Formula["llvm"].opt_bin}/clang++"
     ENV["AR"] = "#{Formula["llvm"].opt_bin}/llvm-ar"
-    ENV["MACOSX_DEPLOYMENT_TARGET"] = `/usr/bin/sw_vers -productVersion`
+    macosx_deployment_target = MacOS.full_version.to_s
+    ENV["MACOSX_DEPLOYMENT_TARGET"] = macosx_deployment_target
+    # build/gen.py passes CFLAGS to C++ compiles as well, so CXXFLAGS would only duplicate these.
     ENV.append "CFLAGS", "-I#{Formula["llvm"].opt_include} -D_LIBCPP_DISABLE_AVAILABILITY"
     ENV.append "LDFLAGS", "-L#{Formula["llvm"].opt_lib} -L#{Formula["llvm"].opt_lib}/c++ -L#{Formula["llvm"].opt_lib}/unwind -lunwind --ld-path=#{Formula["lld"].opt_bin}/ld64.lld"
+
+    # build/gen.py appends its own -mmacosx-version-min after CFLAGS and LDFLAGS, and the last one wins,
+    # so the deployment target has to be replaced there.
+    inreplace "build/gen.py", /-mmacosx-version-min=[\d.]+/, "-mmacosx-version-min=#{macosx_deployment_target}"
 
     # llvm-project/llvm supported --icf=all flag
     inreplace "build/gen.py", /(if options.use_icf) and not platform.is_darwin\(\):/, "\\1:"
