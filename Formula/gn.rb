@@ -28,6 +28,6 @@ class Gn < Formula
     system "#{Formula["ninja"].opt_prefix}/bin/ninja", "-v", "-C", "out", "gn"
 
     bin.install "out/gn" => "gn"
-    lib.install "out/gn_lib.a" => "gn_lib.a"
+    lib.install "out/libgn_lib.a" => "gn_lib.a"
   end
 end
